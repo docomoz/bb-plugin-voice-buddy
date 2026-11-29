@@ -1,0 +1,1084 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import {
+  experimental_ProviderIcon as ProviderIcon,
+  experimental_usePluginId as usePluginId,
+  experimental_useProviders as useProviders,
+  useBbNavigate,
+  useRpc,
+} from "@get-bb/plugin-sdk/app";
+import { toast } from "sonner";
+import { Button } from "@/components/ui/button";
+import { usePortalScopeProps } from "@/lib/portal-scope";
+import {
+  GEMINI_LIVE_VOICES,
+  STT_PROVIDER_IDS,
+  TTS_PROVIDER_IDS,
+  type CloudTtsProviderId,
+  type ServerWsMessage,
+  type SttProviderId,
+  type TtsProviderId,
+  type VoiceEngineMode,
+  type VoiceInputMode,
+  type VoiceSessionState,
+} from "../shared/protocol.js";
+import type { VoiceBuddyRpcContract, VoiceInfo } from "../shared/rpc.js";
+import { VoiceOrb } from "./VoiceOrb.js";
+import { MicrophoneCapture } from "./audio/audio-capture.js";
+import { VoiceAudioPlayer } from "./audio/audio-player.js";
+import { VadController } from "./audio/vad.js";
+import { concatInt16Arrays } from "./audio/wav-encoder.js";
+import {
+  CaptionsIcon,
+  CloseIcon,
+  MicIcon,
+  MicOffIcon,
+  StopSquareIcon,
+  ThreadLinkIcon,
+  VoiceBuddyIcon,
+} from "./icons.js";
+import { useVoiceBus, voiceBus, type VoiceLaunchRequest } from "./voice-bus.js";
+import { VoiceWsClient } from "./ws-client.js";
+
+interface CaptionEntry {
+  id: string;
+  role: "user" | "assistant";
+  text: string;
+}
+
+interface BackgroundDelegationState {
+  active: boolean;
+  taskId?: string;
+  taskSummary?: string;
+  toolLabel?: string;
+  startedAt?: number;
+  queuedCount?: number;
+}
+
+const STT_LABELS: Record<SttProviderId, string> = {
+  "bb-builtin": "BB STT",
+  yandex: "Yandex STT",
+  openai: "OpenAI STT",
+  elevenlabs: "ElevenLabs STT",
+  google: "Google STT",
+};
+
+const TTS_LABELS: Record<TtsProviderId, string> = {
+  browser: "Browser TTS",
+  yandex: "Yandex v3",
+  elevenlabs: "ElevenLabs",
+  openai: "OpenAI TTS",
+  google: "Google Chirp 3",
+};
+
+const LIVE_BATCH_FRAMES = 5; // 5 * 20ms = 100ms chunks -> 3200 bytes PCM16
+
+function formatStateLabel(
+  state: VoiceSessionState,
+  opts: {
+    engine: VoiceEngineMode;
+    detail: string | null;
+    muted: boolean;
+    inputMode: VoiceInputMode;
+    isCapturingSpeech: boolean;
+    wsConnected: boolean;
+    reconnectingText: string | null;
+  },
+): string {
+  if (!opts.wsConnected) {
+    return opts.reconnectingText ?? "Connecting to BB server…";
+  }
+  if (opts.muted && (state === "idle" || state === "listening")) {
+    return "Microphone muted (M)";
+  }
+  switch (state) {
+    case "idle":
+      if (opts.detail) return opts.detail;
+      return opts.inputMode === "push-to-talk"
+        ? "Hold Space or orb to speak"
+        : "Ready to talk";
+    case "listening":
+      if (opts.engine === "gemini-live") {
+        return opts.inputMode === "push-to-talk"
+          ? opts.isCapturingSpeech
+            ? "Listening live…"
+            : "Gemini Live • Hold Space or orb"
+          : "Gemini Live • Listening live…";
+      }
+      if (opts.isCapturingSpeech) return "Listening to you…";
+      return opts.inputMode === "push-to-talk"
+        ? "Hold Space or orb to speak"
+        : "Listening…";
+    case "transcribing":
+      return "Transcribing…";
+    case "thinking":
+      return opts.engine === "gemini-live" ? "Thinking…" : "Agent thinking…";
+    case "tool_use":
+      return opts.detail ? opts.detail : "BB agent working with tools…";
+    case "speaking":
+      return opts.engine === "gemini-live"
+        ? "Gemini Live speaking… (interrupt anytime)"
+        : "Speaking… (speak or tap to interrupt)";
+    case "error":
+      return opts.detail ? `Error: ${opts.detail}` : "Something went wrong";
+  }
+}
+
+export function VoiceOverlay() {
+  const bus = useVoiceBus();
+  if (!bus.open || !bus.request) {
+    return null;
+  }
+  return <VoiceOverlaySession key={bus.request.launchId} request={bus.request} />;
+}
+
+function VoiceOverlaySession({ request }: { request: VoiceLaunchRequest }) {
+  const pluginId = usePluginId();
+  const portalScopeProps = usePortalScopeProps();
+  const navigate = useBbNavigate();
+  const rpc = useRpc<VoiceBuddyRpcContract>();
+  const providersState = useProviders();
+
+  const [wsConnected, setWsConnected] = useState(false);
+  const [reconnectingText, setReconnectingText] = useState<string | null>(null);
+  const [sessionState, setSessionState] = useState<VoiceSessionState>("idle");
+  const [stateDetail, setStateDetail] = useState<string | null>(null);
+  const [boundThreadId, setBoundThreadId] = useState<string | null>(
+    request.scope.kind === "thread" || request.scope.kind === "queued-message"
+      ? request.scope.threadId
+      : null,
+  );
+  const [effectiveEngine, setEffectiveEngine] = useState<VoiceEngineMode>("cascade");
+  const [effectiveStt, setEffectiveStt] = useState<SttProviderId>("bb-builtin");
+  const [effectiveTts, setEffectiveTts] = useState<TtsProviderId>("browser");
+  const [activeVoice, setActiveVoice] = useState<string>("browser");
+  const [cloudVoices, setCloudVoices] = useState<VoiceInfo[]>([]);
+  const [inputMode, setInputMode] = useState<VoiceInputMode>("hands-free");
+  const [bargeInEnabled, setBargeInEnabled] = useState<boolean>(true);
+  const [muted, setMuted] = useState(false);
+  const [isCapturingSpeech, setIsCapturingSpeech] = useState(false);
+  const [showCaptions, setShowCaptions] = useState(true);
+  const [captions, setCaptions] = useState<CaptionEntry[]>([]);
+  const [bannerNotice, setBannerNotice] = useState<string | null>(null);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [delegation, setDelegation] = useState<BackgroundDelegationState>({ active: false });
+  const [delegationNow, setDelegationNow] = useState<number>(() => Date.now());
+  const [readyProviders, setReadyProviders] = useState<{
+    geminiLive: boolean;
+    stt: Record<SttProviderId, boolean>;
+    tts: Record<TtsProviderId, boolean>;
+  } | null>(null);
+
+  const wsRef = useRef<VoiceWsClient | null>(null);
+  const captureRef = useRef<MicrophoneCapture | null>(null);
+  const vadRef = useRef<VadController | null>(null);
+  const playerRef = useRef<VoiceAudioPlayer | null>(null);
+  const micRmsRef = useRef(0);
+  const turnGenRef = useRef(1);
+  const utteranceSeqRef = useRef(1);
+  const captionsEndRef = useRef<HTMLDivElement | null>(null);
+  const sessionStateRef = useRef<VoiceSessionState>("idle");
+  sessionStateRef.current = sessionState;
+
+  const boundThreadIdRef = useRef<string | null>(boundThreadId);
+  boundThreadIdRef.current = boundThreadId;
+  const engineRef = useRef<VoiceEngineMode>(effectiveEngine);
+  engineRef.current = effectiveEngine;
+  const inputModeRef = useRef<VoiceInputMode>(inputMode);
+  inputModeRef.current = inputMode;
+  const bargeInRef = useRef<boolean>(bargeInEnabled);
+  bargeInRef.current = bargeInEnabled;
+  const mutedRef = useRef<boolean>(muted);
+  mutedRef.current = muted;
+  const livePttHeldRef = useRef<boolean>(false);
+  const liveBatchRef = useRef<Int16Array[]>([]);
+
+  // Fetch authoritative server config & sync VAD + barge-in settings immediately
+  useEffect(() => {
+    let cancelled = false;
+    void rpc
+      .call("getConfigStatus", {})
+      .then((res) => {
+        if (cancelled) return;
+        setReadyProviders(res.providersReady);
+        setEffectiveEngine(res.effectiveEngine);
+        setEffectiveStt(res.effectiveStt);
+        setEffectiveTts(res.effectiveTts);
+        setInputMode(res.inputMode);
+        setBargeInEnabled(res.bargeInEnabled);
+        bargeInRef.current = res.bargeInEnabled;
+        vadRef.current?.updateConfig({
+          inputMode: res.inputMode,
+          sensitivity: res.vadSensitivity,
+          silenceMs: res.vadSilenceMs,
+          bargeInEnabled: res.bargeInEnabled,
+          maxUtteranceMs: res.effectiveStt === "yandex" ? 26_000 : 55_000,
+        });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [rpc]);
+
+  // Fetch voices for any active cloud Cascade TTS provider (OpenAI, ElevenLabs, Yandex, Google)
+  useEffect(() => {
+    if (effectiveEngine !== "cascade" || effectiveTts === "browser") {
+      setCloudVoices([]);
+      return;
+    }
+    let cancelled = false;
+    void rpc
+      .call("listVoices", { provider: effectiveTts as CloudTtsProviderId })
+      .then((res) => {
+        if (!cancelled) {
+          setCloudVoices(res.voices);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setCloudVoices([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [effectiveEngine, effectiveTts, rpc]);
+
+  // Live elapsed timer for background BB agent pill
+  useEffect(() => {
+    if (!delegation.active) return;
+    setDelegationNow(Date.now());
+    const timer = setInterval(() => {
+      setDelegationNow(Date.now());
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [delegation.active, delegation.startedAt]);
+
+  useEffect(() => {
+    captionsEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [captions, showCaptions]);
+
+  const handleInterrupt = useCallback((reason: "barge_in" | "user_stop" | "mute" = "user_stop") => {
+    turnGenRef.current += 1;
+    playerRef.current?.stopImmediately(turnGenRef.current);
+    vadRef.current?.setAssistantSpeaking(false);
+    wsRef.current?.sendJson({ type: "turn.interrupt", reason });
+    setSessionState("listening");
+    setStateDetail(null);
+  }, []);
+
+  const handleCancelDelegation = useCallback(() => {
+    wsRef.current?.sendDelegationCancel();
+    setDelegation({ active: false });
+    toast.info("Stopped background BB agent task");
+  }, []);
+
+  const handleClose = useCallback(() => {
+    playerRef.current?.stopImmediately();
+    captureRef.current?.stop();
+    wsRef.current?.close();
+    voiceBus.close();
+  }, []);
+
+  const startPttHold = useCallback(() => {
+    if (engineRef.current === "gemini-live") {
+      if (mutedRef.current || livePttHeldRef.current) return;
+      livePttHeldRef.current = true;
+      liveBatchRef.current = [];
+      setIsCapturingSpeech(true);
+      if (playerRef.current?.isPlaying) {
+        handleInterrupt("barge_in");
+      }
+      return;
+    }
+    vadRef.current?.startPtt();
+  }, [handleInterrupt]);
+
+  const stopPttHold = useCallback(() => {
+    if (engineRef.current === "gemini-live") {
+      if (!livePttHeldRef.current) return;
+      livePttHeldRef.current = false;
+      setIsCapturingSpeech(false);
+      if (liveBatchRef.current.length > 0) {
+        const merged = concatInt16Arrays(liveBatchRef.current);
+        liveBatchRef.current = [];
+        wsRef.current?.sendLivePcm16Chunk(merged);
+      }
+      wsRef.current?.sendLiveAudioEnd();
+      return;
+    }
+    vadRef.current?.stopPtt();
+  }, []);
+
+  useEffect(() => {
+    const player = new VoiceAudioPlayer();
+    player.unlock();
+    playerRef.current = player;
+
+    const vad = new VadController(
+      {
+        inputMode: inputModeRef.current,
+        sensitivity: 3.0,
+        silenceMs: 700,
+        bargeInEnabled: bargeInRef.current,
+        maxUtteranceMs: 55_000,
+      },
+      {
+        onSpeechStart: () => {
+          setIsCapturingSpeech(true);
+          setErrorBanner(null);
+        },
+        onBargeInDetected: () => {
+          turnGenRef.current += 1;
+          player.stopImmediately(turnGenRef.current);
+          vad.setAssistantSpeaking(false);
+          wsRef.current?.sendJson({ type: "turn.interrupt", reason: "barge_in" });
+        },
+        onUtteranceReady: (wavBytes, meta) => {
+          setIsCapturingSpeech(false);
+          const seq = utteranceSeqRef.current++;
+          const sent = wsRef.current?.sendAudioUtterance(seq, wavBytes, {
+            bargeIn: meta.triggeredBargeIn,
+          });
+          if (!sent) {
+            setErrorBanner("Not connected to BB server — please try speaking again.");
+          }
+        },
+      },
+    );
+    vadRef.current = vad;
+
+    player.setOnDrained(() => {
+      vad.setAssistantSpeaking(false);
+      if (sessionStateRef.current === "speaking") {
+        setSessionState("listening");
+      }
+    });
+
+    const handleServerMessage = (msg: ServerWsMessage) => {
+      switch (msg.type) {
+        case "session.ready": {
+          turnGenRef.current = msg.turnGeneration;
+          setEffectiveEngine(msg.effectiveEngine);
+          setEffectiveStt(msg.effectiveStt);
+          setEffectiveTts(msg.effectiveTts);
+          setActiveVoice(msg.activeVoice);
+          liveBatchRef.current = [];
+          vad.updateConfig({
+            maxUtteranceMs: msg.effectiveStt === "yandex" ? 26_000 : 55_000,
+          });
+          if (msg.threadId) {
+            setBoundThreadId(msg.threadId);
+          }
+          setBannerNotice(msg.fallbackNotice ?? null);
+          break;
+        }
+        case "state": {
+          if (msg.turnGeneration < turnGenRef.current) return;
+          setSessionState(msg.state);
+          setStateDetail(msg.detail ?? null);
+          if (msg.state === "speaking") {
+            vad.setAssistantSpeaking(true);
+          } else if (msg.state === "listening" || msg.state === "idle") {
+            if (!player.isPlaying) {
+              vad.setAssistantSpeaking(false);
+            }
+          }
+          break;
+        }
+        case "delegation.status": {
+          setDelegation({
+            active: msg.active,
+            taskId: msg.taskId,
+            taskSummary: msg.taskSummary,
+            toolLabel: msg.toolLabel,
+            startedAt: msg.startedAt,
+            queuedCount: msg.queuedCount,
+          });
+          break;
+        }
+        case "thread.bound": {
+          setBoundThreadId(msg.threadId);
+          navigate.toThread(msg.threadId);
+          break;
+        }
+        case "transcript.user": {
+          setErrorBanner(null);
+          setCaptions((prev) => [
+            ...prev.slice(-14),
+            { id: `u_${msg.turnGeneration}_${msg.utteranceSeq}`, role: "user", text: msg.text },
+          ]);
+          break;
+        }
+        case "transcript.assistant_delta": {
+          if (msg.turnGeneration < turnGenRef.current) return;
+          const entryId = `a_${msg.turnGeneration}`;
+          setCaptions((prev) => {
+            const idx = prev.findIndex((c) => c.id === entryId);
+            if (idx === -1) {
+              return [...prev.slice(-14), { id: entryId, role: "assistant", text: msg.delta }];
+            }
+            const next = [...prev];
+            next[idx] = { ...next[idx]!, text: next[idx]!.text + msg.delta };
+            return next;
+          });
+          break;
+        }
+        case "transcript.assistant_done": {
+          if (msg.turnGeneration < turnGenRef.current) return;
+          if (!msg.text) return;
+          const entryId = `a_${msg.turnGeneration}`;
+          setCaptions((prev) => {
+            const idx = prev.findIndex((c) => c.id === entryId);
+            if (idx === -1) {
+              return [...prev.slice(-14), { id: entryId, role: "assistant", text: msg.text }];
+            }
+            const next = [...prev];
+            next[idx] = { ...next[idx]!, text: msg.text };
+            return next;
+          });
+          break;
+        }
+        case "audio.browser_tts": {
+          if (msg.turnGeneration < turnGenRef.current) return;
+          vad.setAssistantSpeaking(true);
+          setSessionState("speaking");
+          player.enqueueBrowserTts(
+            msg.turnGeneration,
+            msg.chunkSeq,
+            msg.text,
+            msg.lang,
+            msg.rate,
+          );
+          break;
+        }
+        case "audio.end": {
+          if (msg.turnGeneration < turnGenRef.current) return;
+          player.markStreamEnded(msg.turnGeneration, msg.totalChunks);
+          if (msg.totalChunks === 0) {
+            vad.setAssistantSpeaking(false);
+            setSessionState("listening");
+          }
+          break;
+        }
+        case "turn.interrupted": {
+          turnGenRef.current = Math.max(turnGenRef.current, msg.turnGeneration);
+          player.stopImmediately(turnGenRef.current);
+          vad.setAssistantSpeaking(false);
+          setSessionState("listening");
+          break;
+        }
+        case "error": {
+          setErrorBanner(msg.message);
+          if (!msg.recoverable) {
+            setSessionState("error");
+            setStateDetail(msg.message);
+          }
+          break;
+        }
+        case "pong":
+          break;
+      }
+    };
+
+    const ws = new VoiceWsClient(pluginId, {
+      onOpen: (isReconnect) => {
+        setWsConnected(true);
+        setReconnectingText(null);
+        setErrorBanner(null);
+        const currentThreadId = boundThreadIdRef.current;
+        const scope =
+          isReconnect && currentThreadId
+            ? ({ kind: "thread", threadId: currentThreadId } as const)
+            : request.scope;
+        ws.sendJson({
+          type: "session.start",
+          scope,
+          selection: request.selection ?? null,
+          overrides: {
+            inputMode: inputModeRef.current,
+          },
+          clientLocale: typeof navigator !== "undefined" ? navigator.language : undefined,
+        });
+      },
+      onMessage: handleServerMessage,
+      onAudioFrame: (frame) => {
+        if (frame.turnGeneration < turnGenRef.current) return;
+        vad.setAssistantSpeaking(true);
+        setSessionState("speaking");
+        if (frame.codec === "pcm24") {
+          player.enqueuePcm24Chunk(frame.turnGeneration, frame.chunkSeq, frame.audioBytes);
+        } else {
+          player.enqueueBinaryChunk(frame.turnGeneration, frame.chunkSeq, frame.audioBytes);
+        }
+      },
+      onReconnecting: (attempt, maxAttempts) => {
+        setReconnectingText(`Reconnecting to BB server (${attempt}/${maxAttempts})…`);
+      },
+      onError: (message) => {
+        setErrorBanner(message);
+      },
+      onClose: ({ willReconnect }) => {
+        setWsConnected(false);
+        if (!willReconnect) {
+          setReconnectingText(null);
+        }
+      },
+    });
+    wsRef.current = ws;
+    ws.connect();
+
+    const capture = new MicrophoneCapture();
+    captureRef.current = capture;
+    void capture
+      .start({
+        onFrame: (pcm16, rms) => {
+          micRmsRef.current = rms;
+
+          if (engineRef.current === "gemini-live") {
+            if (mutedRef.current) return;
+            if (inputModeRef.current === "push-to-talk" && !livePttHeldRef.current) {
+              return;
+            }
+            // Honor bargeInEnabled === false by sending silence frames during playback
+            // so Gemini's server VAD clock stays continuous without speaker self-interruption.
+            const frameToSend =
+              !bargeInRef.current && player.isPlaying
+                ? new Int16Array(pcm16.length)
+                : pcm16;
+            liveBatchRef.current.push(frameToSend);
+            if (liveBatchRef.current.length >= LIVE_BATCH_FRAMES) {
+              const merged = concatInt16Arrays(liveBatchRef.current);
+              liveBatchRef.current = [];
+              ws.sendLivePcm16Chunk(merged);
+            }
+            return;
+          }
+
+          vad.processFrame(pcm16, rms);
+        },
+        onError: (err) => {
+          setErrorBanner(err.message);
+          setSessionState("error");
+          setStateDetail(err.message);
+        },
+      })
+      .catch((err) => {
+        const message = err instanceof Error ? err.message : String(err);
+        setErrorBanner(message);
+        setSessionState("error");
+        setStateDetail(message);
+      });
+
+    return () => {
+      capture.stop();
+      ws.close();
+      player.dispose();
+      captureRef.current = null;
+      wsRef.current = null;
+      playerRef.current = null;
+      vadRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pluginId, request.launchId]);
+
+  useEffect(() => {
+    vadRef.current?.updateConfig({ inputMode });
+    if (inputMode === "push-to-talk") {
+      setIsCapturingSpeech(false);
+      livePttHeldRef.current = false;
+      liveBatchRef.current = [];
+    }
+  }, [inputMode]);
+
+  useEffect(() => {
+    vadRef.current?.setMuted(muted);
+    if (muted) {
+      micRmsRef.current = 0;
+      setIsCapturingSpeech(false);
+      livePttHeldRef.current = false;
+      liveBatchRef.current = [];
+    }
+  }, [muted]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        handleClose();
+        return;
+      }
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLSelectElement
+      ) {
+        return;
+      }
+      if (
+        (e.key === "m" || e.key === "M" || e.key === "ь" || e.key === "Ь") &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey
+      ) {
+        e.preventDefault();
+        setMuted((prev) => !prev);
+        return;
+      }
+      if (e.code === "Space" && inputMode === "push-to-talk" && !e.repeat) {
+        e.preventDefault();
+        startPttHold();
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === "Space" && inputMode === "push-to-talk") {
+        e.preventDefault();
+        stopPttHold();
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+    };
+  }, [handleClose, inputMode, startPttHold, stopPttHold]);
+
+  const activeProvider = useMemo(() => {
+    const providerId = request.selection?.providerId;
+    if (!providerId) return null;
+    return providersState.providers.find((p) => p.id === providerId) ?? null;
+  }, [providersState.providers, request.selection?.providerId]);
+
+  const handleSessionOverride = (patch: {
+    engine?: VoiceEngineMode;
+    sttProvider?: SttProviderId;
+    ttsProvider?: TtsProviderId;
+    voiceId?: string;
+  }) => {
+    if (patch.engine) {
+      playerRef.current?.stopImmediately();
+      liveBatchRef.current = [];
+      toast.info(
+        patch.engine === "gemini-live"
+          ? "Switching to Gemini Live Hybrid (~0.4s)…"
+          : "Switching to Cascade mode (direct BB agent)",
+      );
+    }
+    if (patch.sttProvider) {
+      toast.info(`STT switched to ${STT_LABELS[patch.sttProvider]}`);
+    }
+    if (patch.ttsProvider) {
+      toast.info(`TTS switched to ${TTS_LABELS[patch.ttsProvider]}`);
+    }
+    if (patch.voiceId) {
+      setActiveVoice(patch.voiceId);
+      toast.info(`Voice: ${patch.voiceId}`);
+    }
+    wsRef.current?.sendJson({
+      type: "session.update",
+      overrides: patch,
+    });
+  };
+
+  // In Gemini Live mode, never allow orb tap / turn.interrupt to kill background BB agent tasks
+  const canInterrupt =
+    effectiveEngine === "gemini-live"
+      ? sessionState === "speaking" || sessionState === "thinking"
+      : sessionState === "speaking" ||
+        sessionState === "thinking" ||
+        sessionState === "tool_use" ||
+        sessionState === "transcribing";
+
+  const statusText = formatStateLabel(sessionState, {
+    engine: effectiveEngine,
+    detail: stateDetail,
+    muted,
+    inputMode,
+    isCapturingSpeech,
+    wsConnected,
+    reconnectingText,
+  });
+
+  const geminiReady = readyProviders ? readyProviders.geminiLive : true;
+  const delegationElapsedSec =
+    delegation.active && delegation.startedAt
+      ? Math.max(0, Math.floor((delegationNow - delegation.startedAt) / 1000))
+      : 0;
+
+  const overlay = (
+    <div
+      {...portalScopeProps}
+      role="dialog"
+      aria-modal="true"
+      aria-label="BB Voice Buddy"
+      className="fixed inset-0 z-50 flex flex-col bg-background/95 text-foreground backdrop-blur-md"
+    >
+      {/* Header */}
+      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-border/60 px-4 py-3 sm:px-6">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <div className="flex size-8 shrink-0 items-center justify-center rounded-full bg-primary/15 text-primary">
+            <VoiceBuddyIcon className="size-4" />
+          </div>
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <span className="text-sm font-semibold tracking-tight">BB Voice Buddy</span>
+              {activeProvider ? (
+                <span className="inline-flex items-center gap-1 rounded-full border border-border bg-card px-2 py-0.5 text-xs text-muted-foreground">
+                  <ProviderIcon providerKind="agent" provider={activeProvider} className="size-3.5" />
+                  <span className="truncate max-w-[140px]">
+                    {request.selection?.model || activeProvider.displayName}
+                  </span>
+                </span>
+              ) : request.selection?.model ? (
+                <span className="inline-flex items-center rounded-full border border-border bg-card px-2 py-0.5 text-xs text-muted-foreground">
+                  {request.selection.model}
+                </span>
+              ) : null}
+            </div>
+            <p className="truncate text-xs text-muted-foreground">
+              {boundThreadId ? `Thread ${boundThreadId}` : "New voice thread"}
+            </p>
+          </div>
+        </div>
+
+        {/* Engine / Voice / Provider controls */}
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            aria-label="Voice engine"
+            value={effectiveEngine}
+            onChange={(e) =>
+              handleSessionOverride({ engine: e.target.value as VoiceEngineMode })
+            }
+            className="h-8 rounded-md border border-border bg-card px-2 text-xs font-medium text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
+          >
+            <option value="cascade">Cascade (BB agent)</option>
+            <option value="gemini-live" disabled={!geminiReady}>
+              Gemini Live (~0.4s + BB){!geminiReady ? " (no key)" : ""}
+            </option>
+          </select>
+
+          {effectiveEngine === "gemini-live" ? (
+            <select
+              aria-label="Gemini Live voice"
+              value={activeVoice}
+              onChange={(e) => handleSessionOverride({ voiceId: e.target.value })}
+              className="h-8 rounded-md border border-border bg-card px-2 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
+            >
+              {GEMINI_LIVE_VOICES.map((v) => (
+                <option key={v} value={v}>
+                  Voice: {v}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <>
+              <select
+                aria-label="STT provider"
+                value={effectiveStt}
+                onChange={(e) =>
+                  handleSessionOverride({ sttProvider: e.target.value as SttProviderId })
+                }
+                className="h-8 rounded-md border border-border bg-card px-2 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
+              >
+                {STT_PROVIDER_IDS.map((id) => {
+                  const ready = readyProviders ? readyProviders.stt[id] : true;
+                  return (
+                    <option key={id} value={id} disabled={!ready}>
+                      {STT_LABELS[id]}
+                      {!ready ? " (no key)" : ""}
+                    </option>
+                  );
+                })}
+              </select>
+
+              <select
+                aria-label="TTS provider"
+                value={effectiveTts}
+                onChange={(e) =>
+                  handleSessionOverride({ ttsProvider: e.target.value as TtsProviderId })
+                }
+                className="h-8 rounded-md border border-border bg-card px-2 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
+              >
+                {TTS_PROVIDER_IDS.map((id) => {
+                  const ready = readyProviders ? readyProviders.tts[id] : true;
+                  return (
+                    <option key={id} value={id} disabled={!ready}>
+                      {TTS_LABELS[id]}
+                      {!ready ? " (no key)" : ""}
+                    </option>
+                  );
+                })}
+              </select>
+
+              {effectiveTts !== "browser" && cloudVoices.length > 0 && (
+                <select
+                  aria-label="Cloud TTS voice"
+                  value={activeVoice}
+                  onChange={(e) => handleSessionOverride({ voiceId: e.target.value })}
+                  className="h-8 max-w-[160px] rounded-md border border-border bg-card px-2 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
+                >
+                  {!cloudVoices.some((v) => v.id === activeVoice) && activeVoice && (
+                    <option value={activeVoice}>{activeVoice}</option>
+                  )}
+                  {cloudVoices.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.label}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </>
+          )}
+
+          <Button
+            variant="ghost"
+            size="icon"
+            aria-label="Close Voice Buddy"
+            onClick={handleClose}
+          >
+            <CloseIcon className="size-5" />
+          </Button>
+        </div>
+      </header>
+
+      {/* Banners */}
+      {(bannerNotice || errorBanner) && (
+        <div className="mx-auto mt-3 flex w-full max-w-xl flex-col gap-2 px-4">
+          {bannerNotice && (
+            <div className="rounded-lg border border-border bg-card/90 px-3 py-2 text-xs text-muted-foreground">
+              {bannerNotice}
+            </div>
+          )}
+          {errorBanner && (
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+              <span className="min-w-0 flex-1">{errorBanner}</span>
+              <div className="flex shrink-0 items-center gap-1.5">
+                {effectiveEngine === "gemini-live" && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-6 px-2 text-[11px]"
+                    onClick={() => {
+                      setErrorBanner(null);
+                      handleSessionOverride({ engine: "cascade" });
+                    }}
+                  >
+                    Use Cascade
+                  </Button>
+                )}
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="h-6 px-2 text-[11px]"
+                  onClick={() => setErrorBanner(null)}
+                >
+                  Dismiss
+                </Button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Main Stage */}
+      <main className="flex min-h-0 flex-1 flex-col items-center justify-center gap-5 px-4 py-4">
+        <VoiceOrb
+          state={sessionState}
+          getMicLevel={() => (muted ? 0 : micRmsRef.current)}
+          getOutputMetrics={() =>
+            playerRef.current?.getOutputFrequencyMetrics() ?? {
+              level: 0,
+              bass: 0,
+              mid: 0,
+              treble: 0,
+            }
+          }
+          isCapturingSpeech={isCapturingSpeech}
+          isPttMode={inputMode === "push-to-talk"}
+          onClick={() => {
+            if (canInterrupt) {
+              handleInterrupt("user_stop");
+            }
+          }}
+          onPttStart={startPttHold}
+          onPttEnd={stopPttHold}
+        />
+
+        <div className="text-center">
+          <div className="inline-flex items-center gap-2 rounded-full border border-border/70 bg-card/80 px-3.5 py-1.5 text-sm font-medium text-foreground">
+            <span
+              className={`size-2 rounded-full ${
+                !wsConnected
+                  ? "bg-muted-foreground"
+                  : sessionState === "error"
+                    ? "bg-destructive"
+                    : sessionState === "speaking" || isCapturingSpeech
+                      ? "bg-primary animate-pulse"
+                      : "bg-primary/70"
+              }`}
+            />
+            <span>{statusText}</span>
+          </div>
+        </div>
+
+        {/* Non-blocking Background BB Agent Delegation Pill */}
+        {delegation.active && (
+          <div
+            role="status"
+            aria-label="Background BB Agent Task"
+            className="flex w-full max-w-2xl flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/30 bg-primary/10 px-3.5 py-2 text-xs text-foreground shadow-sm"
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="size-2 shrink-0 animate-ping rounded-full bg-primary" />
+              <span className="font-semibold text-primary">BB Agent</span>
+              <span className="text-muted-foreground">·</span>
+              <span className="truncate font-medium">
+                {delegation.toolLabel || delegation.taskSummary || "Working in background…"}
+              </span>
+              <span className="text-muted-foreground">·</span>
+              <span className="tabular-nums text-muted-foreground">{delegationElapsedSec}s</span>
+              {(delegation.queuedCount ?? 0) > 0 && (
+                <span className="rounded-full bg-primary/20 px-1.5 py-0.5 text-[10px] font-semibold text-primary">
+                  +{delegation.queuedCount} queued
+                </span>
+              )}
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {boundThreadId && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="h-6 rounded-full px-2.5 text-[11px]"
+                  onClick={() => {
+                    navigate.toThread(boundThreadId);
+                    handleClose();
+                  }}
+                >
+                  Open thread
+                </Button>
+              )}
+              <Button
+                variant="destructive"
+                size="sm"
+                className="h-6 rounded-full px-2.5 text-[11px]"
+                onClick={handleCancelDelegation}
+              >
+                Stop
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {/* Live Captions */}
+        {showCaptions && (
+          <div className="w-full max-w-2xl rounded-xl border border-border/60 bg-card/70 px-4 py-3">
+            {captions.length === 0 ? (
+              <p className="text-center text-xs text-muted-foreground">
+                {effectiveEngine === "gemini-live"
+                  ? "Gemini Live is listening in real time — talk naturally, and coding or tool tasks run automatically in the background on your BB agent."
+                  : inputMode === "push-to-talk"
+                    ? "Press and hold Space or the orb to speak."
+                    : "Start speaking — your agent will reply aloud and save the conversation in the thread."}
+              </p>
+            ) : (
+              <div className="max-h-40 space-y-2 overflow-y-auto pr-1 text-sm">
+                {captions.map((entry) => (
+                  <div
+                    key={entry.id}
+                    className={
+                      entry.role === "user"
+                        ? "text-muted-foreground"
+                        : "text-foreground"
+                    }
+                  >
+                    <span className="mr-1.5 text-xs font-semibold uppercase tracking-wide opacity-70">
+                      {entry.role === "user" ? "You:" : "AI:"}
+                    </span>
+                    <span className="whitespace-pre-wrap break-words">
+                      {entry.text.replace(/```[\s\S]*?```/g, "[code snippet in thread]")}
+                    </span>
+                  </div>
+                ))}
+                <div ref={captionsEndRef} />
+              </div>
+            )}
+          </div>
+        )}
+      </main>
+
+      {/* Bottom Controls Dock */}
+      <footer className="border-t border-border/60 px-4 py-4">
+        <div className="mx-auto flex max-w-xl flex-wrap items-center justify-center gap-3">
+          <Button
+            variant={muted ? "destructive" : "secondary"}
+            size="icon"
+            className="size-12 rounded-full"
+            aria-label={muted ? "Unmute microphone" : "Mute microphone"}
+            onClick={() => setMuted((prev) => !prev)}
+          >
+            {muted ? <MicOffIcon className="size-5" /> : <MicIcon className="size-5" />}
+          </Button>
+
+          <Button
+            variant="outline"
+            size="sm"
+            className="rounded-full px-3.5"
+            onClick={() =>
+              setInputMode((prev) =>
+                prev === "hands-free" ? "push-to-talk" : "hands-free",
+              )
+            }
+          >
+            {inputMode === "hands-free"
+              ? effectiveEngine === "gemini-live"
+                ? "Hands-Free (Live)"
+                : "Hands-Free (VAD)"
+              : "Push-to-Talk [Space]"}
+          </Button>
+
+          {canInterrupt && (
+            <Button
+              variant="destructive"
+              size="sm"
+              className="rounded-full px-3.5"
+              onClick={() => handleInterrupt("user_stop")}
+            >
+              <StopSquareIcon className="size-4" />
+              <span>Interrupt</span>
+            </Button>
+          )}
+
+          <Button
+            variant={showCaptions ? "secondary" : "outline"}
+            size="icon"
+            className="rounded-full"
+            aria-label={showCaptions ? "Hide captions" : "Show captions"}
+            onClick={() => setShowCaptions((prev) => !prev)}
+          >
+            <CaptionsIcon className="size-4" />
+          </Button>
+
+          {boundThreadId && (
+            <Button
+              variant="outline"
+              size="sm"
+              className="rounded-full px-3"
+              onClick={() => {
+                navigate.toThread(boundThreadId);
+                handleClose();
+              }}
+            >
+              <ThreadLinkIcon className="size-4" />
+              <span>Open thread</span>
+            </Button>
+          )}
+        </div>
+      </footer>
+    </div>
+  );
+
+  if (typeof document === "undefined") return null;
+  return createPortal(overlay, document.body);
+}
