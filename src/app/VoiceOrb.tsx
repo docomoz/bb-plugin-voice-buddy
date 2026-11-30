@@ -296,13 +296,13 @@ void main() {
   vec3 haloCol = mix(uColA, uColB, haloMix);
   vec3 tightCol = mix(uColB, uColC, 0.5 + 0.5 * sin(ang * 2.0 + uTime * 0.65));
 
-  // Soft circular containment fade near canvas border in compact mode so glow never clips on square edge
-  float edgeFade = mix(1.0, 1.0 - smoothstep(0.84, 0.99, d), uCompact);
+  // Smooth circular containment fade before canvas border so ambient bloom & ripples never show a square edge
+  float edgeFade = 1.0 - smoothstep(mix(0.74, 0.84, uCompact), 0.99, d);
   float rawGlowA = clamp(wideBloom + tightHalo * (1.0 - wideBloom), 0.0, 0.92);
   vec3 glowRgb = (wideBloom * haloCol + tightHalo * (1.0 - wideBloom) * tightCol) / max(rawGlowA, 0.0001);
   float glowA = rawGlowA * edgeFade;
 
-  float ripA = clamp(rippleSum * mix(0.95, 0.78, uIsLight), 0.0, 0.55);
+  float ripA = clamp(rippleSum * mix(0.95, 0.78, uIsLight), 0.0, 0.55) * edgeFade;
   float bgA = ripA + glowA * (1.0 - ripA);
   vec3 bgRgb = (tightCol * ripA + glowRgb * glowA * (1.0 - ripA)) / max(bgA, 0.0001);
 
