@@ -8,29 +8,65 @@ interface Rgb {
   b: number;
 }
 
-interface ResolvedPalette {
-  primary: Rgb;
-  ink: Rgb;
+interface ThemeContext {
+  isLight: boolean;
   canvas: Rgb;
-  success: Rgb;
-  warning: Rgb;
-  attention: Rgb;
-  destructive: Rgb;
-  merged: Rgb;
 }
 
-const FALLBACK_PALETTE: ResolvedPalette = {
-  primary: { r: 217, g: 119, b: 87 },
-  ink: { r: 230, g: 230, b: 235 },
+const DEFAULT_THEME: ThemeContext = {
+  isLight: false,
   canvas: { r: 20, g: 20, b: 24 },
-  success: { r: 34, g: 197, b: 94 },
-  warning: { r: 245, g: 158, b: 11 },
-  attention: { r: 59, g: 130, b: 246 },
-  destructive: { r: 239, g: 68, b: 68 },
-  merged: { r: 168, g: 85, b: 247 },
 };
 
-function resolveCssColorToRgb(probeCtx: CanvasRenderingContext2D, cssValue: string, fallback: Rgb): Rgb {
+// Pure, airy Liquid Glass crystal palettes (intentionally decoupled from muddy earthy theme primaries)
+const GLASS_PALETTES = {
+  idle: {
+    a: { r: 125, g: 211, b: 252 }, // ice sky
+    b: { r: 196, g: 181, b: 253 }, // soft lavender pearl
+    c: { r: 153, g: 246, b: 228 }, // mint crystal
+  },
+  listening: {
+    a: { r: 56, g: 189, b: 248 }, // luminous sky
+    b: { r: 94, g: 234, b: 212 }, // aqua glass
+    c: { r: 165, g: 180, b: 252 }, // periwinkle refraction
+  },
+  capturing: {
+    a: { r: 14, g: 165, b: 233 }, // vivid azure
+    b: { r: 45, g: 212, b: 191 }, // radiant teal
+    c: { r: 129, g: 140, b: 248 }, // bright indigo
+  },
+  transcribing: {
+    a: { r: 99, g: 102, b: 241 }, // crystal indigo
+    b: { r: 56, g: 189, b: 248 }, // ice cyan
+    c: { r: 216, g: 180, b: 254 }, // airy violet
+  },
+  thinking: {
+    a: { r: 129, g: 140, b: 248 }, // soft indigo
+    b: { r: 192, g: 132, b: 252 }, // opal purple
+    c: { r: 103, g: 232, b: 249 }, // glacier cyan
+  },
+  tool_use: {
+    a: { r: 59, g: 130, b: 246 }, // sapphire
+    b: { r: 56, g: 189, b: 248 }, // sky
+    c: { r: 167, g: 139, b: 250 }, // soft amethyst
+  },
+  speaking: {
+    a: { r: 56, g: 189, b: 248 }, // vibrant sky
+    b: { r: 167, g: 139, b: 250 }, // iridescent violet
+    c: { r: 244, g: 114, b: 182 }, // prism rose glint
+  },
+  error: {
+    a: { r: 251, g: 113, b: 133 }, // rose quartz
+    b: { r: 253, g: 164, b: 175 }, // soft coral
+    c: { r: 251, g: 191, b: 36 }, // warm amber edge
+  },
+} as const;
+
+function resolveCssColorToRgb(
+  probeCtx: CanvasRenderingContext2D,
+  cssValue: string,
+  fallback: Rgb,
+): Rgb {
   const trimmed = cssValue.trim();
   if (!trimmed) return fallback;
   try {
@@ -46,33 +82,32 @@ function resolveCssColorToRgb(probeCtx: CanvasRenderingContext2D, cssValue: stri
   }
 }
 
-function readThemePalette(el: HTMLElement | null): ResolvedPalette {
-  if (typeof document === "undefined" || !el) return FALLBACK_PALETTE;
+function readThemeContext(el: HTMLElement | null): ThemeContext {
+  if (typeof document === "undefined" || !el) return DEFAULT_THEME;
   const probe = document.createElement("canvas");
   probe.width = 1;
   probe.height = 1;
   const ctx = probe.getContext("2d", { willReadFrequently: true });
-  if (!ctx) return FALLBACK_PALETTE;
+  if (!ctx) return DEFAULT_THEME;
 
   const styles = getComputedStyle(el);
   const rootStyles = getComputedStyle(document.documentElement);
-  const pick = (name: string): string =>
-    styles.getPropertyValue(name).trim() || rootStyles.getPropertyValue(name).trim();
+  const bgCss =
+    styles.getPropertyValue("--background").trim() ||
+    styles.getPropertyValue("--canvas").trim() ||
+    rootStyles.getPropertyValue("--background").trim() ||
+    rootStyles.getPropertyValue("--canvas").trim();
 
+  const canvas = resolveCssColorToRgb(ctx, bgCss, DEFAULT_THEME.canvas);
+  const luminance = (0.2126 * canvas.r + 0.7152 * canvas.g + 0.0722 * canvas.b) / 255;
   return {
-    primary: resolveCssColorToRgb(ctx, pick("--primary"), FALLBACK_PALETTE.primary),
-    ink: resolveCssColorToRgb(ctx, pick("--ink") || pick("--foreground"), FALLBACK_PALETTE.ink),
-    canvas: resolveCssColorToRgb(ctx, pick("--canvas") || pick("--background"), FALLBACK_PALETTE.canvas),
-    success: resolveCssColorToRgb(ctx, pick("--success"), FALLBACK_PALETTE.success),
-    warning: resolveCssColorToRgb(ctx, pick("--warning"), FALLBACK_PALETTE.warning),
-    attention: resolveCssColorToRgb(ctx, pick("--attention"), FALLBACK_PALETTE.attention),
-    destructive: resolveCssColorToRgb(ctx, pick("--destructive"), FALLBACK_PALETTE.destructive),
-    merged: resolveCssColorToRgb(ctx, pick("--pr-merged"), FALLBACK_PALETTE.merged),
+    isLight: luminance > 0.55,
+    canvas,
   };
 }
 
 function rgba(c: Rgb, a: number): string {
-  return `rgba(${c.r}, ${c.g}, ${c.b}, ${a.toFixed(3)})`;
+  return `rgba(${c.r}, ${c.g}, ${c.b}, ${Math.max(0, Math.min(1, a)).toFixed(3)})`;
 }
 
 function lerpRgb(a: Rgb, b: Rgb, t: number): Rgb {
@@ -106,7 +141,7 @@ export function VoiceOrb({
 }: VoiceOrbProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const paletteRef = useRef<ResolvedPalette>(FALLBACK_PALETTE);
+  const themeRef = useRef<ThemeContext>(DEFAULT_THEME);
 
   const stateRef = useRef(state);
   stateRef.current = state;
@@ -118,12 +153,12 @@ export function VoiceOrb({
   getOutputRef.current = getOutputMetrics;
 
   useEffect(() => {
-    const refreshPalette = () => {
-      paletteRef.current = readThemePalette(containerRef.current);
+    const refreshTheme = () => {
+      themeRef.current = readThemeContext(containerRef.current);
     };
-    refreshPalette();
+    refreshTheme();
 
-    const observer = new MutationObserver(refreshPalette);
+    const observer = new MutationObserver(refreshTheme);
     observer.observe(document.documentElement, {
       attributes: true,
       attributeFilter: ["class", "style", "data-theme"],
@@ -141,7 +176,7 @@ export function VoiceOrb({
       typeof window !== "undefined" &&
       window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
 
-    const SIZE = 260;
+    const SIZE = 280;
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     canvas.width = SIZE * dpr;
     canvas.height = SIZE * dpr;
@@ -154,22 +189,27 @@ export function VoiceOrb({
     let smoothTreble = 0;
     let phase = 0;
 
-    const drawBlob = (
+    // Smooth color transitions between states so the glass never snaps harshly
+    let curA: Rgb = { ...GLASS_PALETTES.listening.a };
+    let curB: Rgb = { ...GLASS_PALETTES.listening.b };
+    let curC: Rgb = { ...GLASS_PALETTES.listening.c };
+
+    const traceLiquidPath = (
       cx: number,
       cy: number,
       baseR: number,
       amp: number,
       t: number,
-      seedOffset: number,
-      fillStyle: CanvasGradient | string,
+      seed: number,
     ) => {
-      const steps = 64;
+      const steps = 96;
       ctx.beginPath();
       for (let i = 0; i <= steps; i++) {
         const angle = (i / steps) * Math.PI * 2;
-        const w1 = Math.sin(angle * 3 + t * 1.9 + seedOffset) * amp;
-        const w2 = Math.cos(angle * 5 - t * 2.6 + seedOffset * 1.4) * (amp * 0.55);
-        const w3 = Math.sin(angle * 2 + t * 1.1 - seedOffset) * (amp * 0.35);
+        // Subtle, silky surface-tension harmonics — stays spherical like a floating glass droplet
+        const w1 = Math.sin(angle * 2 + t * 1.15 + seed) * amp;
+        const w2 = Math.cos(angle * 3 - t * 1.65 + seed * 1.3) * (amp * 0.55);
+        const w3 = Math.sin(angle * 4 + t * 2.1 - seed * 0.7) * (amp * 0.22);
         const r = baseR + w1 + w2 + w3;
         const x = cx + Math.cos(angle) * r;
         const y = cy + Math.sin(angle) * r;
@@ -177,196 +217,278 @@ export function VoiceOrb({
         else ctx.lineTo(x, y);
       }
       ctx.closePath();
-      ctx.fillStyle = fillStyle;
-      ctx.fill();
     };
 
     const render = () => {
       const st = stateRef.current;
-      const pal = paletteRef.current;
+      const { isLight } = themeRef.current;
       const mic = Math.min(1, getMicRef.current() * 7.5);
       const out = getOutputRef.current();
 
       const targetLevel =
         st === "speaking"
-          ? Math.max(0.15, out.level)
+          ? Math.max(0.16, out.level)
           : st === "listening" || capturingRef.current
             ? mic
             : st === "thinking" || st === "tool_use"
-              ? 0.22
+              ? 0.2
               : st === "transcribing"
-                ? 0.32
+                ? 0.28
                 : 0.05;
 
-      smoothLevel += (targetLevel - smoothLevel) * 0.16;
-      smoothBass += (out.bass - smoothBass) * 0.18;
-      smoothMid += (out.mid - smoothMid) * 0.18;
-      smoothTreble += (out.treble - smoothTreble) * 0.18;
+      smoothLevel += (targetLevel - smoothLevel) * 0.14;
+      smoothBass += (out.bass - smoothBass) * 0.16;
+      smoothMid += (out.mid - smoothMid) * 0.16;
+      smoothTreble += (out.treble - smoothTreble) * 0.16;
 
       const speed = reducedMotion
-        ? 0.008
+        ? 0.006
         : st === "speaking"
-          ? 0.045 + smoothLevel * 0.04
+          ? 0.036 + smoothLevel * 0.032
           : st === "transcribing"
-            ? 0.055
+            ? 0.044
             : st === "thinking" || st === "tool_use"
-              ? 0.032
-              : 0.02 + smoothLevel * 0.025;
+              ? 0.028
+              : 0.016 + smoothLevel * 0.022;
       phase += speed;
+
+      // Resolve target crystal palette and lerp smoothly
+      const targetPal =
+        st === "listening" && capturingRef.current
+          ? GLASS_PALETTES.capturing
+          : GLASS_PALETTES[st] ?? GLASS_PALETTES.listening;
+      curA = lerpRgb(curA, targetPal.a, 0.08);
+      curB = lerpRgb(curB, targetPal.b, 0.08);
+      curC = lerpRgb(curC, targetPal.c, 0.08);
 
       ctx.clearRect(0, 0, SIZE, SIZE);
       const cx = SIZE / 2;
       const cy = SIZE / 2;
 
-      // Pick theme-harmonized core & aura colors per state
-      let coreA = pal.primary;
-      let coreB = pal.merged;
-      if (st === "listening") {
-        coreA = capturingRef.current ? pal.success : pal.primary;
-        coreB = pal.success;
-      } else if (st === "transcribing") {
-        coreA = pal.attention;
-        coreB = pal.primary;
-      } else if (st === "thinking") {
-        const mix = (Math.sin(phase * 0.8) + 1) * 0.5;
-        coreA = lerpRgb(pal.primary, pal.merged, mix);
-        coreB = lerpRgb(pal.merged, pal.attention, mix);
-      } else if (st === "tool_use") {
-        coreA = pal.attention;
-        coreB = pal.warning;
-      } else if (st === "speaking") {
-        coreA = pal.primary;
-        coreB = pal.attention;
-      } else if (st === "error") {
-        coreA = pal.destructive;
-        coreB = pal.warning;
-      }
-
-      const breathe = reducedMotion ? 0 : Math.sin(phase * 1.2) * 2.5;
-      const baseRadius =
+      const breathe = reducedMotion ? 0 : Math.sin(phase * 1.1) * 2.2;
+      const baseR =
         st === "transcribing"
-          ? 64 - smoothLevel * 5 + breathe
-          : 68 + smoothLevel * 18 + smoothBass * 10 + breathe;
+          ? 70 - smoothLevel * 4 + breathe
+          : 74 + smoothLevel * 13 + smoothBass * 7 + breathe;
 
-      // Outer ambient glow
-      const glowRadius = baseRadius + 44 + smoothLevel * 22;
-      const glow = ctx.createRadialGradient(cx, cy, baseRadius * 0.4, cx, cy, glowRadius);
-      glow.addColorStop(0, rgba(coreA, 0.28 + smoothLevel * 0.22));
-      glow.addColorStop(0.55, rgba(coreB, 0.12 + smoothLevel * 0.1));
-      glow.addColorStop(1, rgba(coreB, 0));
-      ctx.beginPath();
-      ctx.arc(cx, cy, glowRadius, 0, Math.PI * 2);
-      ctx.fillStyle = glow;
-      ctx.fill();
-
-      // Tool-use segmented rotating ring
-      if (st === "tool_use") {
-        const segments = 12;
-        const ringR = baseRadius + 20;
-        ctx.save();
-        ctx.translate(cx, cy);
-        ctx.rotate(phase * 0.9);
-        ctx.lineWidth = 3;
-        ctx.lineCap = "round";
-        for (let i = 0; i < segments; i++) {
-          const a0 = (i / segments) * Math.PI * 2;
-          const a1 = a0 + (Math.PI * 2) / segments * 0.52;
-          ctx.beginPath();
-          ctx.arc(0, 0, ringR, a0, a1);
-          ctx.strokeStyle = rgba(i % 2 === 0 ? pal.attention : pal.warning, 0.72);
-          ctx.stroke();
-        }
-        ctx.restore();
-      }
-
-      // Thinking orbital rings
-      if (st === "thinking") {
-        ctx.save();
-        ctx.translate(cx, cy);
-        for (let i = 0; i < 2; i++) {
-          ctx.save();
-          ctx.rotate(phase * (i === 0 ? 0.75 : -0.55) + i * 1.1);
-          ctx.beginPath();
-          ctx.ellipse(0, 0, baseRadius + 20, baseRadius + 4, 0, 0, Math.PI * 2);
-          ctx.strokeStyle = rgba(i === 0 ? coreA : coreB, 0.45);
-          ctx.lineWidth = 2;
-          ctx.stroke();
-          ctx.restore();
-        }
-        ctx.restore();
-      }
-
-      // Transcribing converging ripples
-      if (st === "transcribing") {
-        for (let i = 0; i < 2; i++) {
-          const prog = ((phase * 0.65 + i * 0.5) % 1);
-          const r = baseRadius + (1 - prog) * 36;
-          ctx.beginPath();
-          ctx.arc(cx, cy, r, 0, Math.PI * 2);
-          ctx.strokeStyle = rgba(pal.attention, prog * 0.55);
-          ctx.lineWidth = 2;
-          ctx.stroke();
-        }
-      }
-
-      // Multi-layer organic fluid orb
-      const outerAmp = reducedMotion
+      // Very gentle liquid distortion — retains glass-droplet elegance
+      const deformAmp = reducedMotion
         ? 0
         : st === "speaking"
-          ? 4 + smoothMid * 16 + smoothTreble * 8
+          ? 2.0 + smoothMid * 6.5 + smoothTreble * 3.5
           : st === "listening"
-            ? 2 + smoothLevel * 14
-            : 2.2;
+            ? 1.1 + smoothLevel * 5.2
+            : 1.3;
 
-      const gradOuter = ctx.createRadialGradient(
-        cx - baseRadius * 0.25,
-        cy - baseRadius * 0.25,
-        baseRadius * 0.1,
+      // 1. Airy ambient caustic aura / drop-shadow underneath the glass sphere
+      const auraOffsetY = isLight ? 12 : 4;
+      const auraR = baseR + 48 + smoothLevel * 18;
+      const aura = ctx.createRadialGradient(
         cx,
-        cy,
-        baseRadius + 16,
-      );
-      gradOuter.addColorStop(0, rgba(coreB, 0.55));
-      gradOuter.addColorStop(1, rgba(coreA, 0.28));
-      drawBlob(cx, cy, baseRadius + 6, outerAmp * 1.15, phase, 2.1, gradOuter);
-
-      const gradCore = ctx.createRadialGradient(
-        cx - baseRadius * 0.28,
-        cy - baseRadius * 0.3,
-        baseRadius * 0.08,
+        cy + auraOffsetY,
+        baseR * 0.35,
         cx,
-        cy,
-        baseRadius,
+        cy + auraOffsetY,
+        auraR,
       );
-      gradCore.addColorStop(0, rgba(lerpRgb(coreA, { r: 255, g: 255, b: 255 }, 0.38), 0.96));
-      gradCore.addColorStop(0.55, rgba(coreA, 0.92));
-      gradCore.addColorStop(1, rgba(coreB, 0.88));
-      drawBlob(cx, cy, baseRadius, outerAmp * 0.8, phase * 1.1, 0, gradCore);
-
-      // Subtle inner specular highlight
-      const spec = ctx.createRadialGradient(
-        cx - baseRadius * 0.28,
-        cy - baseRadius * 0.28,
-        2,
-        cx - baseRadius * 0.2,
-        cy - baseRadius * 0.2,
-        baseRadius * 0.52,
-      );
-      spec.addColorStop(0, "rgba(255, 255, 255, 0.38)");
-      spec.addColorStop(1, "rgba(255, 255, 255, 0)");
+      aura.addColorStop(0, rgba(curA, isLight ? 0.22 + smoothLevel * 0.12 : 0.32 + smoothLevel * 0.16));
+      aura.addColorStop(0.5, rgba(curB, isLight ? 0.11 + smoothLevel * 0.06 : 0.15 + smoothLevel * 0.08));
+      aura.addColorStop(1, rgba(curC, 0));
       ctx.beginPath();
-      ctx.arc(cx, cy, baseRadius * 0.85, 0, Math.PI * 2);
-      ctx.fillStyle = spec;
+      ctx.arc(cx, cy + auraOffsetY, auraR, 0, Math.PI * 2);
+      ctx.fillStyle = aura;
       ctx.fill();
 
-      // Idle subtle border ring
-      if (st === "idle") {
-        ctx.beginPath();
-        ctx.arc(cx, cy, baseRadius + 12, 0, Math.PI * 2);
-        ctx.strokeStyle = rgba(pal.ink, 0.18);
-        ctx.lineWidth = 1.5;
-        ctx.stroke();
+      // 2. Delicate outward glass ripples during speech / listening activity / transcribing
+      if (!reducedMotion && (st === "speaking" || capturingRef.current || st === "transcribing")) {
+        const rippleCount = 2;
+        for (let i = 0; i < rippleCount; i++) {
+          const prog = (phase * 0.42 + i / rippleCount) % 1;
+          const r =
+            st === "transcribing"
+              ? baseR + (1 - prog) * 34
+              : baseR + 4 + prog * (28 + smoothLevel * 16);
+          const alpha = Math.sin(prog * Math.PI) * (isLight ? 0.38 : 0.32);
+          ctx.beginPath();
+          ctx.arc(cx, cy, r, 0, Math.PI * 2);
+          ctx.strokeStyle = rgba(i === 0 ? curA : curB, alpha);
+          ctx.lineWidth = 1.25;
+          ctx.stroke();
+        }
       }
+
+      // Subtle thinking / tool-use gossamer orbit
+      if (st === "thinking" || st === "tool_use") {
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate(phase * 0.65);
+        ctx.beginPath();
+        ctx.ellipse(0, 0, baseR + 18, baseR + 6, 0, 0, Math.PI * 2);
+        ctx.strokeStyle = rgba(curA, isLight ? 0.32 : 0.38);
+        ctx.lineWidth = 1.25;
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // 3. Outer liquid-glass shell & clipped translucent interior caustics
+      ctx.save();
+      traceLiquidPath(cx, cy, baseR, deformAmp, phase, 0);
+
+      // Soft translucent frosted-glass base fill (lets background breathe through!)
+      const glassBase = ctx.createRadialGradient(
+        cx - baseR * 0.25,
+        cy - baseR * 0.3,
+        baseR * 0.06,
+        cx,
+        cy,
+        baseR * 1.08,
+      );
+      if (isLight) {
+        glassBase.addColorStop(0, "rgba(255, 255, 255, 0.88)");
+        glassBase.addColorStop(0.55, rgba(lerpRgb(curA, { r: 255, g: 255, b: 255 }, 0.62), 0.52));
+        glassBase.addColorStop(0.88, rgba(lerpRgb(curB, { r: 255, g: 255, b: 255 }, 0.35), 0.44));
+        glassBase.addColorStop(1, rgba(curA, 0.32));
+      } else {
+        glassBase.addColorStop(0, "rgba(255, 255, 255, 0.26)");
+        glassBase.addColorStop(0.45, rgba(curA, 0.32));
+        glassBase.addColorStop(0.82, rgba(curB, 0.28));
+        glassBase.addColorStop(1, rgba(curC, 0.22));
+      }
+      ctx.fillStyle = glassBase;
+      ctx.fill();
+
+      // Clip interior so liquid light swirls stay smoothly refracted inside the droplet
+      ctx.clip();
+
+      // Orbiting internal liquid-light ribbons (3 soft translucent chromatic lobes)
+      const lobes: Array<{ angle: number; dist: number; rad: number; color: Rgb; alpha: number }> = [
+        {
+          angle: phase * 0.9,
+          dist: baseR * (0.34 + smoothLevel * 0.1),
+          rad: baseR * 0.78,
+          color: curA,
+          alpha: isLight ? 0.46 : 0.58,
+        },
+        {
+          angle: -phase * 0.75 + 2.1,
+          dist: baseR * (0.38 + smoothMid * 0.12),
+          rad: baseR * 0.72,
+          color: curB,
+          alpha: isLight ? 0.42 : 0.52,
+        },
+        {
+          angle: phase * 0.6 + 4.2,
+          dist: baseR * (0.32 + smoothTreble * 0.12),
+          rad: baseR * 0.66,
+          color: curC,
+          alpha: isLight ? 0.36 : 0.46,
+        },
+      ];
+
+      ctx.globalCompositeOperation = isLight ? "source-over" : "screen";
+      for (const lobe of lobes) {
+        const lx = cx + Math.cos(lobe.angle) * lobe.dist;
+        const ly = cy + Math.sin(lobe.angle) * lobe.dist;
+        const lg = ctx.createRadialGradient(lx, ly, 2, lx, ly, lobe.rad);
+        lg.addColorStop(0, rgba(lobe.color, lobe.alpha));
+        lg.addColorStop(0.55, rgba(lobe.color, lobe.alpha * 0.38));
+        lg.addColorStop(1, rgba(lobe.color, 0));
+        ctx.beginPath();
+        ctx.arc(lx, ly, lobe.rad, 0, Math.PI * 2);
+        ctx.fillStyle = lg;
+        ctx.fill();
+      }
+
+      // Luminous frosted center core (gives airy pearl translucency)
+      ctx.globalCompositeOperation = "source-over";
+      const pearlCore = ctx.createRadialGradient(
+        cx - baseR * 0.14,
+        cy - baseR * 0.18,
+        2,
+        cx,
+        cy,
+        baseR * 0.75,
+      );
+      pearlCore.addColorStop(0, isLight ? "rgba(255, 255, 255, 0.78)" : "rgba(255, 255, 255, 0.36)");
+      pearlCore.addColorStop(0.55, isLight ? "rgba(255, 255, 255, 0.22)" : "rgba(255, 255, 255, 0.08)");
+      pearlCore.addColorStop(1, "rgba(255, 255, 255, 0)");
+      ctx.beginPath();
+      ctx.arc(cx, cy, baseR, 0, Math.PI * 2);
+      ctx.fillStyle = pearlCore;
+      ctx.fill();
+
+      // 4. Bottom-right internal refraction bounce (Fresnel caustic glow inside glass edge)
+      const bounceGrad = ctx.createRadialGradient(
+        cx + baseR * 0.36,
+        cy + baseR * 0.42,
+        2,
+        cx + baseR * 0.28,
+        cy + baseR * 0.34,
+        baseR * 0.72,
+      );
+      bounceGrad.addColorStop(
+        0,
+        rgba(lerpRgb(curB, { r: 255, g: 255, b: 255 }, isLight ? 0.35 : 0.5), isLight ? 0.55 : 0.62),
+      );
+      bounceGrad.addColorStop(0.55, rgba(curA, isLight ? 0.18 : 0.22));
+      bounceGrad.addColorStop(1, "rgba(255, 255, 255, 0)");
+      ctx.beginPath();
+      ctx.arc(cx, cy, baseR * 1.05, 0, Math.PI * 2);
+      ctx.fillStyle = bounceGrad;
+      ctx.fill();
+
+      // 5. Crisp curved Liquid-Glass specular highlight crescent (top-left optical reflection)
+      ctx.save();
+      ctx.translate(cx - baseR * 0.27, cy - baseR * 0.34);
+      ctx.rotate(-0.62);
+      const specW = baseR * 0.46;
+      const specH = baseR * 0.22;
+      const specGrad = ctx.createLinearGradient(0, -specH, 0, specH);
+      specGrad.addColorStop(0, isLight ? "rgba(255, 255, 255, 0.96)" : "rgba(255, 255, 255, 0.78)");
+      specGrad.addColorStop(0.6, isLight ? "rgba(255, 255, 255, 0.35)" : "rgba(255, 255, 255, 0.22)");
+      specGrad.addColorStop(1, "rgba(255, 255, 255, 0)");
+      ctx.beginPath();
+      ctx.ellipse(0, 0, specW, specH, 0, 0, Math.PI * 2);
+      ctx.fillStyle = specGrad;
+      ctx.fill();
+      ctx.restore();
+
+      // Small sharp secondary glint dot
+      ctx.beginPath();
+      ctx.arc(cx - baseR * 0.42, cy - baseR * 0.12, Math.max(2.5, baseR * 0.045), 0, Math.PI * 2);
+      ctx.fillStyle = isLight ? "rgba(255, 255, 255, 0.85)" : "rgba(255, 255, 255, 0.6)";
+      ctx.fill();
+
+      ctx.restore(); // exit clip
+
+      // 6. Iridescent Fresnel glass rim stroke around outer contour
+      traceLiquidPath(cx, cy, baseR, deformAmp, phase, 0);
+      const rimGrad = ctx.createLinearGradient(
+        cx - baseR,
+        cy - baseR,
+        cx + baseR,
+        cy + baseR,
+      );
+      if (isLight) {
+        rimGrad.addColorStop(0, "rgba(255, 255, 255, 0.95)");
+        rimGrad.addColorStop(0.38, rgba(curA, 0.45));
+        rimGrad.addColorStop(0.72, rgba(curB, 0.5));
+        rimGrad.addColorStop(1, "rgba(255, 255, 255, 0.85)");
+      } else {
+        rimGrad.addColorStop(0, "rgba(255, 255, 255, 0.75)");
+        rimGrad.addColorStop(0.38, rgba(curA, 0.55));
+        rimGrad.addColorStop(0.72, rgba(curC, 0.5));
+        rimGrad.addColorStop(1, "rgba(255, 255, 255, 0.55)");
+      }
+      ctx.strokeStyle = rimGrad;
+      ctx.lineWidth = isLight ? 1.8 : 1.5;
+      ctx.stroke();
+
+      // Hairline outer prismatic halo ring
+      traceLiquidPath(cx, cy, baseR + 1.5, deformAmp * 0.95, phase, 0);
+      ctx.strokeStyle = rgba(curA, isLight ? 0.18 : 0.22);
+      ctx.lineWidth = 1;
+      ctx.stroke();
 
       rafId = requestAnimationFrame(render);
     };
@@ -398,11 +520,11 @@ export function VoiceOrb({
         onPointerUp={isPttMode ? () => onPttEnd?.() : undefined}
         onPointerCancel={isPttMode ? () => onPttEnd?.() : undefined}
         onPointerLeave={isPttMode ? () => onPttEnd?.() : undefined}
-        className="group relative flex size-[260px] cursor-pointer select-none items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        className="group relative flex size-[280px] cursor-pointer select-none items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >
         <canvas
           ref={canvasRef}
-          className="size-[260px] transition-transform duration-150 group-active:scale-95"
+          className="size-[280px] transition-transform duration-200 ease-out group-hover:scale-[1.02] group-active:scale-95"
         />
       </button>
     </div>

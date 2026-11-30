@@ -218,7 +218,7 @@ function VoiceOverlaySession({ request }: { request: VoiceLaunchRequest }) {
   const [bargeInEnabled, setBargeInEnabled] = useState<boolean>(true);
   const [muted, setMuted] = useState(false);
   const [isCapturingSpeech, setIsCapturingSpeech] = useState(false);
-  const [showCaptions, setShowCaptions] = useState(true);
+  const [showCaptions, setShowCaptions] = useState(false);
   const [minimized, setMinimized] = useState(false);
   const [miniPos, setMiniPos] = useState<MiniPosition | null>(() => loadSavedMiniPosition());
   const [captions, setCaptions] = useState<CaptionEntry[]>([]);
