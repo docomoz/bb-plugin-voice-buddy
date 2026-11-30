@@ -1059,6 +1059,7 @@ function VoiceOverlaySession({ request }: { request: VoiceLaunchRequest }) {
       <main className="flex min-h-0 flex-1 flex-col items-center justify-center gap-5 px-4 py-4">
         <VoiceOrb
           state={sessionState}
+          muted={muted}
           getMicLevel={() => (muted ? 0 : micRmsRef.current)}
           getOutputMetrics={() =>
             playerRef.current?.getOutputFrequencyMetrics() ?? {
@@ -1293,19 +1294,6 @@ function VoiceOverlaySession({ request }: { request: VoiceLaunchRequest }) {
   );
 
   const lastCaption = captions.length > 0 ? captions[captions.length - 1] : null;
-  const miniOrbClass = !wsConnected
-    ? "bg-muted-foreground/40"
-    : muted
-      ? "bg-gradient-to-br from-rose-400 to-red-500 shadow-[0_0_12px_rgba(244,63,94,0.45)]"
-      : sessionState === "error"
-        ? "bg-gradient-to-br from-rose-400 to-amber-400 shadow-[0_0_12px_rgba(244,63,94,0.5)]"
-        : sessionState === "speaking"
-          ? "bg-gradient-to-tr from-sky-400 via-violet-400 to-pink-400 shadow-[0_0_18px_rgba(167,139,250,0.65)] animate-pulse"
-          : isCapturingSpeech
-            ? "bg-gradient-to-tr from-cyan-400 via-teal-300 to-indigo-400 shadow-[0_0_18px_rgba(45,212,191,0.65)] animate-pulse"
-            : sessionState === "thinking" || sessionState === "tool_use" || sessionState === "transcribing"
-              ? "bg-gradient-to-tr from-indigo-400 via-fuchsia-400 to-sky-300 shadow-[0_0_16px_rgba(129,140,248,0.55)] animate-pulse"
-              : "bg-gradient-to-tr from-sky-300 via-purple-300 to-teal-300 shadow-[0_0_14px_rgba(125,211,252,0.5)]";
 
   const miniOverlay = (
     <div
@@ -1325,21 +1313,35 @@ function VoiceOverlaySession({ request }: { request: VoiceLaunchRequest }) {
       {/* Draggable mini header */}
       <div
         onPointerDown={handleMiniDragStart}
-        className="flex cursor-grab select-none items-center justify-between gap-2.5 border-b border-border/60 px-3 py-2.5 active:cursor-grabbing"
+        className="flex cursor-grab select-none items-center justify-between gap-2.5 border-b border-border/60 px-3 py-2 active:cursor-grabbing"
       >
-        <div className="flex min-w-0 items-center gap-2.5">
-          <button
-            type="button"
-            aria-label={canInterrupt ? "Stop speaking" : "BB Voice Buddy status"}
+        <div className="flex min-w-0 items-center gap-2">
+          <VoiceOrb
+            size={52}
+            compact
+            muted={muted}
+            state={sessionState}
+            getMicLevel={() => (muted ? 0 : micRmsRef.current)}
+            getOutputMetrics={() =>
+              playerRef.current?.getOutputFrequencyMetrics() ?? {
+                level: 0,
+                bass: 0,
+                mid: 0,
+                treble: 0,
+              }
+            }
+            isCapturingSpeech={isCapturingSpeech}
+            isPttMode={inputMode === "push-to-talk"}
+            ariaLabel={canInterrupt ? "Stop speaking" : "BB Voice Buddy mini orb"}
+            className="-my-1.5 -ml-1.5"
             onClick={() => {
               if (canInterrupt) {
                 handleInterrupt("user_stop");
               }
             }}
-            className="relative flex size-8 shrink-0 items-center justify-center rounded-full bg-background/80 ring-1 ring-border/70"
-          >
-            <span className={`size-4 rounded-full transition-all ${miniOrbClass}`} />
-          </button>
+            onPttStart={startPttHold}
+            onPttEnd={stopPttHold}
+          />
           <div className="min-w-0">
             <div className="flex items-center gap-1.5">
               <span className="truncate text-xs font-semibold tracking-tight">BB Voice Buddy</span>

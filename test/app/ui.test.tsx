@@ -171,7 +171,8 @@ describe("app UI slots & Guided Setup Studio", () => {
     fireEvent.click(miniBtn);
 
     // Switches to floating mini player region while session stays open
-    await slot.findByRole("region", { name: /BB Voice Buddy mini player/i });
+    const miniRegion = await slot.findByRole("region", { name: /BB Voice Buddy mini player/i });
+    expect(miniRegion.querySelector("canvas")).not.toBeNull();
     expect(voiceBus.getSnapshot().open).toBe(true);
 
     // Pressing Escape while minimized must NOT close the active voice session

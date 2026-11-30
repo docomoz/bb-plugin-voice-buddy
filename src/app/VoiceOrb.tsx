@@ -40,6 +40,15 @@ const LUXURY_HUE_STOPS: ReadonlyArray<readonly [number, number, number]> = [
   [184, 218, 272], // Glacier Aqua -> Azure -> Amethyst
 ];
 
+/**
+ * Shared clock across mount/unmount transitions (Fullscreen <-> Floating Mini Player)
+ * so switching overlay modes keeps the exact same hue & fluid wave phase seamlessly.
+ */
+const sharedOrbClock = {
+  time: Math.random() * 12,
+  colorCyclePos: Math.random() * LUXURY_HUE_STOPS.length,
+};
+
 function hslToRgb(h: number, s: number, l: number): Rgb {
   const hue = ((h % 360) + 360) % 360;
   const c = (1 - Math.abs(2 * l - 1)) * s;
@@ -93,6 +102,7 @@ function sampleIridescentPalette(
   isLight: boolean,
   energy: number,
   errorMix: number,
+  mutedMix: number,
 ): PaletteTriad {
   const count = LUXURY_HUE_STOPS.length;
   const wrapped = ((cyclePos % count) + count) % count;
@@ -109,29 +119,39 @@ function sampleIridescentPalette(
   const hC = lerpAngleDeg(stop0[2], stop1[2], smooth);
 
   const satBoost = Math.min(0.08, energy * 0.08);
-  const rawDeep = hslToRgb(hA - 20, 0.78, isLight ? 0.44 : 0.30);
-  const rawA = hslToRgb(hA, Math.min(0.94, 0.86 + satBoost), isLight ? 0.56 : 0.52);
-  const rawB = hslToRgb(hB, Math.min(0.95, 0.88 + satBoost), isLight ? 0.63 : 0.59);
-  const rawC = hslToRgb(hC, Math.min(0.92, 0.84 + satBoost), isLight ? 0.70 : 0.65);
-  const rawPearl = lerpRgb(hslToRgb(hB, 0.45, 0.96), { r: 255, g: 255, b: 255 }, 0.62);
+  let deep = hslToRgb(hA - 20, 0.78, isLight ? 0.44 : 0.30);
+  let a = hslToRgb(hA, Math.min(0.94, 0.86 + satBoost), isLight ? 0.56 : 0.52);
+  let b = hslToRgb(hB, Math.min(0.95, 0.88 + satBoost), isLight ? 0.63 : 0.59);
+  let c = hslToRgb(hC, Math.min(0.92, 0.84 + satBoost), isLight ? 0.70 : 0.65);
+  let pearl = lerpRgb(hslToRgb(hB, 0.45, 0.96), { r: 255, g: 255, b: 255 }, 0.62);
 
-  if (errorMix <= 0.005) {
-    return { deep: rawDeep, a: rawA, b: rawB, c: rawC, pearl: rawPearl };
+  if (mutedMix > 0.005) {
+    // Softly cool/dim into frosted slate-lavender when mic is muted
+    const m = mutedMix * 0.65;
+    const muteDeep = isLight ? { r: 120, g: 126, b: 142 } : { r: 64, g: 68, b: 82 };
+    const muteA = isLight ? { r: 156, g: 162, b: 178 } : { r: 102, g: 108, b: 126 };
+    const muteB = isLight ? { r: 184, g: 188, b: 202 } : { r: 132, g: 138, b: 156 };
+    const muteC = isLight ? { r: 210, g: 214, b: 226 } : { r: 162, g: 168, b: 186 };
+    deep = lerpRgb(deep, muteDeep, m);
+    a = lerpRgb(a, muteA, m);
+    b = lerpRgb(b, muteB, m);
+    c = lerpRgb(c, muteC, m);
   }
 
-  const errDeep = { r: 168, g: 36, b: 68 };
-  const errA = { r: 244, g: 82, b: 112 };
-  const errB = { r: 251, g: 136, b: 148 };
-  const errC = { r: 253, g: 186, b: 116 };
-  const errPearl = { r: 255, g: 241, b: 242 };
+  if (errorMix > 0.005) {
+    const errDeep = { r: 168, g: 36, b: 68 };
+    const errA = { r: 244, g: 82, b: 112 };
+    const errB = { r: 251, g: 136, b: 148 };
+    const errC = { r: 253, g: 186, b: 116 };
+    const errPearl = { r: 255, g: 241, b: 242 };
+    deep = lerpRgb(deep, errDeep, errorMix);
+    a = lerpRgb(a, errA, errorMix);
+    b = lerpRgb(b, errB, errorMix);
+    c = lerpRgb(c, errC, errorMix);
+    pearl = lerpRgb(pearl, errPearl, errorMix);
+  }
 
-  return {
-    deep: lerpRgb(rawDeep, errDeep, errorMix),
-    a: lerpRgb(rawA, errA, errorMix),
-    b: lerpRgb(rawB, errB, errorMix),
-    c: lerpRgb(rawC, errC, errorMix),
-    pearl: lerpRgb(rawPearl, errPearl, errorMix),
-  };
+  return { deep, a, b, c, pearl };
 }
 
 function resolveCssColorToRgb(
@@ -210,6 +230,7 @@ uniform float uBass;
 uniform float uMid;
 uniform float uTreble;
 uniform float uIsLight;
+uniform float uCompact;
 uniform float uSpeaking;
 uniform float uThinking;
 uniform float uListening;
@@ -234,8 +255,12 @@ void main() {
   float ang = atan(uv.y, uv.x);
 
   float energy = clamp(uLevel + uBass * 0.45, 0.0, 1.3);
-  float breathe = sin(uTime * 1.15) * 0.008;
-  float baseR = 0.545 + uLevel * 0.045 + uBass * 0.032 - uTranscribing * 0.032 + breathe;
+  float breathe = sin(uTime * 1.15) * mix(0.008, 0.012, uCompact);
+  float baseR = mix(0.545, 0.675, uCompact)
+    + uLevel * mix(0.045, 0.055, uCompact)
+    + uBass * mix(0.032, 0.038, uCompact)
+    - uTranscribing * 0.032
+    + breathe;
 
   // Sleek organic acoustic micro-breathing (never lumpy, keeps sculptural form)
   float microAmp = (0.003 + uSpeaking * 0.009 + uListening * 0.005) * (0.45 + uLevel + uMid * 0.6);
@@ -243,17 +268,20 @@ void main() {
   float R = baseR + microAmp * microWave;
 
   // 1. Airy directional atmospheric ambient glow behind the sphere
-  float gOffY = mix(0.015, 0.075, uIsLight);
+  float gOffY = mix(0.015, 0.075, uIsLight) * mix(1.0, 0.45, uCompact);
   float dGlow = length(vec2(uv.x, uv.y - gOffY));
-  float wideBloom = exp(-dGlow * dGlow * mix(2.15, 2.95, uIsLight))
-    * (mix(0.42, 0.24, uIsLight) + energy * mix(0.18, 0.12, uIsLight));
-  float haloDist = (d - R * 1.015) / 0.115;
+  float bloomTight = mix(mix(2.15, 2.95, uIsLight), mix(3.4, 4.1, uIsLight), uCompact);
+  float wideBloom = exp(-dGlow * dGlow * bloomTight)
+    * (mix(0.42, 0.24, uIsLight) + energy * mix(0.18, 0.12, uIsLight))
+    * mix(1.0, 0.82, uCompact);
+  float haloWidth = mix(0.115, 0.095, uCompact);
+  float haloDist = (d - R * 1.015) / haloWidth;
   float tightHalo = exp(-(haloDist * haloDist)) * mix(0.32, 0.20, uIsLight);
 
   // Soft Gaussian acoustic pulse ripples during active speech / listening / transcribing
   float activeWave = clamp(uSpeaking + uListening * 0.85 + uTranscribing * 0.85, 0.0, 1.0);
   float rippleSum = 0.0;
-  if (activeWave > 0.01) {
+  if (activeWave > 0.01 && uCompact < 0.5) {
     for (int i = 0; i < 2; i++) {
       float fi = float(i);
       float prog = fract(uTime * 0.36 + fi * 0.5);
@@ -268,15 +296,19 @@ void main() {
   vec3 haloCol = mix(uColA, uColB, haloMix);
   vec3 tightCol = mix(uColB, uColC, 0.5 + 0.5 * sin(ang * 2.0 + uTime * 0.65));
 
-  float glowA = clamp(wideBloom + tightHalo * (1.0 - wideBloom), 0.0, 0.92);
-  vec3 glowRgb = (wideBloom * haloCol + tightHalo * (1.0 - wideBloom) * tightCol) / max(glowA, 0.0001);
+  // Soft circular containment fade near canvas border in compact mode so glow never clips on square edge
+  float edgeFade = mix(1.0, 1.0 - smoothstep(0.84, 0.99, d), uCompact);
+  float rawGlowA = clamp(wideBloom + tightHalo * (1.0 - wideBloom), 0.0, 0.92);
+  vec3 glowRgb = (wideBloom * haloCol + tightHalo * (1.0 - wideBloom) * tightCol) / max(rawGlowA, 0.0001);
+  float glowA = rawGlowA * edgeFade;
 
   float ripA = clamp(rippleSum * mix(0.95, 0.78, uIsLight), 0.0, 0.55);
   float bgA = ripA + glowA * (1.0 - ripA);
   vec3 bgRgb = (tightCol * ripA + glowRgb * glowA * (1.0 - ripA)) / max(bgA, 0.0001);
 
   // 2. Sculptural 3D holographic liquid-crystal sphere
-  float mask = 1.0 - smoothstep(R - 0.013, R + 0.013, d);
+  float edgeAA = mix(0.013, 0.032, uCompact);
+  float mask = 1.0 - smoothstep(R - edgeAA, R + edgeAA, d);
   vec3 sphereCol = vec3(0.0);
 
   if (mask > 0.001) {
@@ -457,6 +489,7 @@ function initWebGlOrb(canvas: HTMLCanvasElement): WebGlOrbRenderer | null {
     "uMid",
     "uTreble",
     "uIsLight",
+    "uCompact",
     "uSpeaking",
     "uThinking",
     "uListening",
@@ -531,6 +564,11 @@ export interface VoiceOrbProps {
   getOutputMetrics: () => OutputFrequencyMetrics;
   isCapturingSpeech: boolean;
   isPttMode: boolean;
+  muted?: boolean;
+  size?: number;
+  compact?: boolean;
+  ariaLabel?: string;
+  className?: string;
   onClick?: () => void;
   onPttStart?: () => void;
   onPttEnd?: () => void;
@@ -542,6 +580,11 @@ export function VoiceOrb({
   getOutputMetrics,
   isCapturingSpeech,
   isPttMode,
+  muted = false,
+  size = 300,
+  compact = false,
+  ariaLabel: ariaLabelProp,
+  className,
   onClick,
   onPttStart,
   onPttEnd,
@@ -554,6 +597,10 @@ export function VoiceOrb({
   stateRef.current = state;
   const capturingRef = useRef(isCapturingSpeech);
   capturingRef.current = isCapturingSpeech;
+  const mutedRef = useRef(muted);
+  mutedRef.current = muted;
+  const compactRef = useRef(compact);
+  compactRef.current = compact;
   const getMicRef = useRef(getMicLevel);
   getMicRef.current = getMicLevel;
   const getOutputRef = useRef(getOutputMetrics);
@@ -581,10 +628,9 @@ export function VoiceOrb({
       typeof window !== "undefined" &&
       window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
 
-    const SIZE = 300;
     const dpr = Math.min(2, window.devicePixelRatio || 1);
-    canvas.width = SIZE * dpr;
-    canvas.height = SIZE * dpr;
+    canvas.width = Math.round(size * dpr);
+    canvas.height = Math.round(size * dpr);
 
     const webgl = initWebGlOrb(canvas);
     let ctx2d: CanvasRenderingContext2D | null = null;
@@ -606,8 +652,7 @@ export function VoiceOrb({
     let listeningMix = 0;
     let transcribingMix = 0;
     let errorMix = 0;
-    let time = Math.random() * 12;
-    let colorCyclePos = Math.random() * LUXURY_HUE_STOPS.length;
+    let mutedMix = mutedRef.current ? 1 : 0;
 
     const setRgbUniform = (loc: WebGLUniformLocation | null, c: Rgb) => {
       if (!webgl || !loc) return;
@@ -641,6 +686,7 @@ export function VoiceOrb({
       listeningMix += ((capturingRef.current ? 1 : 0) - listeningMix) * 0.12;
       transcribingMix += ((st === "transcribing" ? 1 : 0) - transcribingMix) * 0.12;
       errorMix += ((st === "error" ? 1 : 0) - errorMix) * 0.1;
+      mutedMix += ((mutedRef.current ? 1 : 0) - mutedMix) * 0.12;
 
       const timeStep = reducedMotion
         ? 0.004
@@ -651,7 +697,7 @@ export function VoiceOrb({
             : st === "transcribing"
               ? 0.03
               : 0.014 + smoothLevel * 0.022;
-      time += timeStep;
+      sharedOrbClock.time += timeStep;
 
       // Dynamic floating hue progression across our 6 curated luxury stops (~24s full tour at rest, faster when speaking)
       const hueStep = reducedMotion
@@ -663,9 +709,16 @@ export function VoiceOrb({
             : st === "thinking" || st === "tool_use"
               ? 0.0052
               : 0.0038;
-      colorCyclePos = (colorCyclePos + hueStep) % LUXURY_HUE_STOPS.length;
+      sharedOrbClock.colorCyclePos =
+        (sharedOrbClock.colorCyclePos + hueStep) % LUXURY_HUE_STOPS.length;
 
-      const pal = sampleIridescentPalette(colorCyclePos, isLight, smoothLevel, errorMix);
+      const pal = sampleIridescentPalette(
+        sharedOrbClock.colorCyclePos,
+        isLight,
+        smoothLevel,
+        errorMix,
+        mutedMix,
+      );
 
       if (webgl) {
         const { gl, program, uniforms } = webgl;
@@ -673,12 +726,13 @@ export function VoiceOrb({
         gl.clearColor(0, 0, 0, 0);
         gl.clear(gl.COLOR_BUFFER_BIT);
 
-        gl.uniform1f(uniforms.uTime ?? null, time);
+        gl.uniform1f(uniforms.uTime ?? null, sharedOrbClock.time);
         gl.uniform1f(uniforms.uLevel ?? null, smoothLevel);
         gl.uniform1f(uniforms.uBass ?? null, smoothBass);
         gl.uniform1f(uniforms.uMid ?? null, smoothMid);
         gl.uniform1f(uniforms.uTreble ?? null, smoothTreble);
         gl.uniform1f(uniforms.uIsLight ?? null, isLight ? 1 : 0);
+        gl.uniform1f(uniforms.uCompact ?? null, compactRef.current ? 1 : 0);
         gl.uniform1f(uniforms.uSpeaking ?? null, speakingMix);
         gl.uniform1f(uniforms.uThinking ?? null, thinkingMix);
         gl.uniform1f(uniforms.uListening ?? null, listeningMix);
@@ -692,7 +746,7 @@ export function VoiceOrb({
 
         gl.drawArrays(gl.TRIANGLES, 0, 6);
       } else if (ctx2d) {
-        renderFallback2d(ctx2d, SIZE, pal, isLight, time, smoothLevel);
+        renderFallback2d(ctx2d, size, pal, isLight, sharedOrbClock.time, smoothLevel);
       }
 
       rafId = requestAnimationFrame(render);
@@ -706,19 +760,25 @@ export function VoiceOrb({
         webgl.gl.deleteProgram(webgl.program);
       }
     };
-  }, []);
+  }, [size]);
 
-  const ariaLabel = isPttMode
-    ? "Hold to speak"
-    : state === "speaking" || state === "thinking" || state === "tool_use"
-      ? "Tap to interrupt assistant"
-      : "Voice orb";
+  const computedAriaLabel =
+    ariaLabelProp ??
+    (isPttMode
+      ? "Hold to speak"
+      : state === "speaking" || state === "thinking" || state === "tool_use"
+        ? "Tap to interrupt assistant"
+        : "Voice orb");
 
   return (
-    <div ref={containerRef} className="relative flex items-center justify-center">
+    <div
+      ref={containerRef}
+      className={`relative flex shrink-0 items-center justify-center ${className ?? ""}`}
+    >
       <button
         type="button"
-        aria-label={ariaLabel}
+        aria-label={computedAriaLabel}
+        style={{ width: `${size}px`, height: `${size}px` }}
         onClick={isPttMode ? undefined : onClick}
         onPointerDown={
           isPttMode
@@ -731,11 +791,12 @@ export function VoiceOrb({
         onPointerUp={isPttMode ? () => onPttEnd?.() : undefined}
         onPointerCancel={isPttMode ? () => onPttEnd?.() : undefined}
         onPointerLeave={isPttMode ? () => onPttEnd?.() : undefined}
-        className="group relative flex size-[300px] cursor-pointer select-none items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        className="group relative flex cursor-pointer select-none items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >
         <canvas
           ref={canvasRef}
-          className="size-[300px] transition-transform duration-200 ease-out group-hover:scale-[1.03] group-active:scale-95"
+          style={{ width: `${size}px`, height: `${size}px` }}
+          className="transition-transform duration-200 ease-out group-hover:scale-[1.04] group-active:scale-95"
         />
       </button>
     </div>
