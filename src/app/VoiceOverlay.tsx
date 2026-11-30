@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
 import {
   experimental_ProviderIcon as ProviderIcon,
@@ -73,6 +73,23 @@ const TTS_LABELS: Record<TtsProviderId, string> = {
 };
 
 const LIVE_BATCH_FRAMES = 5; // 5 * 20ms = 100ms chunks -> 3200 bytes PCM16
+
+const DRAG_REGION_STYLE = {
+  WebkitAppRegion: "drag",
+  appRegion: "drag",
+} as CSSProperties;
+
+const NO_DRAG_REGION_STYLE = {
+  WebkitAppRegion: "no-drag",
+  appRegion: "no-drag",
+} as CSSProperties;
+
+function detectMacElectronApp(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent || "";
+  const platform = navigator.platform || "";
+  return /Electron/i.test(ua) && (/Mac/i.test(platform) || /Mac OS X/i.test(ua));
+}
 
 function formatStateLabel(
   state: VoiceSessionState,
@@ -727,6 +744,7 @@ function VoiceOverlaySession({ request }: { request: VoiceLaunchRequest }) {
     reconnectingText,
   });
 
+  const isMacDesktop = useMemo(() => detectMacElectronApp(), []);
   const geminiReady = readyProviders ? readyProviders.geminiLive : true;
   const delegationElapsedSec =
     delegation.active && delegation.startedAt
@@ -741,8 +759,13 @@ function VoiceOverlaySession({ request }: { request: VoiceLaunchRequest }) {
       aria-label="BB Voice Buddy"
       className="fixed inset-0 z-50 flex flex-col bg-background/95 text-foreground backdrop-blur-md"
     >
-      {/* Header */}
-      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-border/60 px-4 py-3 sm:px-6">
+      {/* Header (draggable titlebar region on BB Desktop; reserves space for macOS traffic lights) */}
+      <header
+        style={DRAG_REGION_STYLE}
+        className={`flex select-none flex-wrap items-center justify-between gap-3 border-b border-border/60 py-3 pr-4 sm:pr-6 ${
+          isMacDesktop ? "pl-[84px]" : "pl-4 sm:pl-6"
+        }`}
+      >
         <div className="flex min-w-0 items-center gap-2.5">
           <div className="flex size-8 shrink-0 items-center justify-center rounded-full bg-primary/15 text-primary">
             <VoiceBuddyIcon className="size-4" />
@@ -769,8 +792,8 @@ function VoiceOverlaySession({ request }: { request: VoiceLaunchRequest }) {
           </div>
         </div>
 
-        {/* Engine / Voice / Provider controls */}
-        <div className="flex flex-wrap items-center gap-2">
+        {/* Engine / Voice / Provider controls (explicitly non-draggable so clicks & selects work cleanly) */}
+        <div style={NO_DRAG_REGION_STYLE} className="flex flex-wrap items-center gap-2">
           <select
             aria-label="Voice engine"
             value={effectiveEngine}
@@ -859,12 +882,17 @@ function VoiceOverlaySession({ request }: { request: VoiceLaunchRequest }) {
           )}
 
           <Button
-            variant="ghost"
-            size="icon"
+            variant="outline"
+            size="sm"
+            className="h-8 gap-1.5 rounded-md px-2.5 text-xs font-medium"
             aria-label="Close Voice Buddy"
             onClick={handleClose}
           >
-            <CloseIcon className="size-5" />
+            <CloseIcon className="size-3.5" />
+            <span>Close</span>
+            <kbd className="hidden rounded border border-border/80 bg-muted px-1 py-0.5 font-mono text-[10px] leading-none text-muted-foreground sm:inline">
+              Esc
+            </kbd>
           </Button>
         </div>
       </header>
@@ -1034,72 +1062,112 @@ function VoiceOverlaySession({ request }: { request: VoiceLaunchRequest }) {
         )}
       </main>
 
-      {/* Bottom Controls Dock */}
-      <footer className="border-t border-border/60 px-4 py-4">
-        <div className="mx-auto flex max-w-xl flex-wrap items-center justify-center gap-3">
-          <Button
-            variant={muted ? "destructive" : "secondary"}
-            size="icon"
-            className="size-12 rounded-full"
-            aria-label={muted ? "Unmute microphone" : "Mute microphone"}
-            onClick={() => setMuted((prev) => !prev)}
-          >
-            {muted ? <MicOffIcon className="size-5" /> : <MicIcon className="size-5" />}
-          </Button>
-
-          <Button
-            variant="outline"
-            size="sm"
-            className="rounded-full px-3.5"
-            onClick={() =>
-              setInputMode((prev) =>
-                prev === "hands-free" ? "push-to-talk" : "hands-free",
-              )
-            }
-          >
-            {inputMode === "hands-free"
-              ? effectiveEngine === "gemini-live"
-                ? "Hands-Free (Live)"
-                : "Hands-Free (VAD)"
-              : "Push-to-Talk [Space]"}
-          </Button>
-
-          {canInterrupt && (
+      {/* Bottom Controls Dock — clear, labeled primary actions + explicit mic mode switch */}
+      <footer className="border-t border-border/60 bg-background/80 px-4 py-3.5">
+        <div className="mx-auto flex max-w-2xl flex-col items-center gap-2.5">
+          {/* Primary action row: every button has an icon + clear label */}
+          <div className="flex flex-wrap items-center justify-center gap-2.5">
             <Button
-              variant="destructive"
+              variant={muted ? "destructive" : "secondary"}
               size="sm"
-              className="rounded-full px-3.5"
-              onClick={() => handleInterrupt("user_stop")}
+              className="h-10 gap-2 rounded-full px-4 text-sm font-medium"
+              aria-label={muted ? "Unmute microphone" : "Mute microphone"}
+              onClick={() => setMuted((prev) => !prev)}
             >
-              <StopSquareIcon className="size-4" />
-              <span>Interrupt</span>
+              {muted ? <MicOffIcon className="size-4" /> : <MicIcon className="size-4" />}
+              <span>{muted ? "Unmute" : "Mute"}</span>
             </Button>
-          )}
 
-          <Button
-            variant={showCaptions ? "secondary" : "outline"}
-            size="icon"
-            className="rounded-full"
-            aria-label={showCaptions ? "Hide captions" : "Show captions"}
-            onClick={() => setShowCaptions((prev) => !prev)}
-          >
-            <CaptionsIcon className="size-4" />
-          </Button>
+            {canInterrupt && (
+              <Button
+                variant="destructive"
+                size="sm"
+                className="h-10 gap-2 rounded-full px-4 text-sm font-medium"
+                onClick={() => handleInterrupt("user_stop")}
+              >
+                <StopSquareIcon className="size-4" />
+                <span>Stop speaking</span>
+              </Button>
+            )}
 
-          {boundThreadId && (
+            <Button
+              variant={showCaptions ? "secondary" : "outline"}
+              size="sm"
+              className="h-10 gap-2 rounded-full px-4 text-sm font-medium"
+              aria-label={showCaptions ? "Hide captions" : "Show captions"}
+              aria-pressed={showCaptions}
+              onClick={() => setShowCaptions((prev) => !prev)}
+            >
+              <CaptionsIcon className="size-4" />
+              <span>Captions</span>
+            </Button>
+
+            {boundThreadId && (
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-10 gap-2 rounded-full px-4 text-sm font-medium"
+                onClick={() => {
+                  navigate.toThread(boundThreadId);
+                  handleClose();
+                }}
+              >
+                <ThreadLinkIcon className="size-4" />
+                <span>Back to thread</span>
+              </Button>
+            )}
+
             <Button
               variant="outline"
               size="sm"
-              className="rounded-full px-3"
-              onClick={() => {
-                navigate.toThread(boundThreadId);
-                handleClose();
-              }}
+              className="h-10 gap-2 rounded-full border-destructive/40 px-4 text-sm font-medium text-destructive hover:bg-destructive hover:text-destructive-foreground"
+              aria-label="End voice session"
+              onClick={handleClose}
             >
-              <ThreadLinkIcon className="size-4" />
-              <span>Open thread</span>
+              <CloseIcon className="size-4" />
+              <span>End</span>
             </Button>
-          )}
+          </div>
+
+          {/* Secondary row: clear segmented mic-mode toggle + subtle keyboard hints */}
+          <div className="flex flex-wrap items-center justify-center gap-3 text-xs text-muted-foreground">
+            <div
+              role="group"
+              aria-label="Microphone mode"
+              className="inline-flex items-center rounded-full border border-border/80 bg-card/80 p-0.5"
+            >
+              <button
+                type="button"
+                aria-pressed={inputMode === "hands-free"}
+                onClick={() => setInputMode("hands-free")}
+                className={`rounded-full px-3 py-1 text-xs font-medium transition-colors ${
+                  inputMode === "hands-free"
+                    ? "bg-primary text-primary-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                Hands-Free
+              </button>
+              <button
+                type="button"
+                aria-pressed={inputMode === "push-to-talk"}
+                onClick={() => setInputMode("push-to-talk")}
+                className={`rounded-full px-3 py-1 text-xs font-medium transition-colors ${
+                  inputMode === "push-to-talk"
+                    ? "bg-primary text-primary-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                Push-to-Talk
+              </button>
+            </div>
+
+            <span className="hidden text-[11px] text-muted-foreground/80 sm:inline">
+              {inputMode === "push-to-talk"
+                ? "Hold Space to talk · M mute · Esc close"
+                : "M mute · Esc close"}
+            </span>
+          </div>
         </div>
       </footer>
     </div>
