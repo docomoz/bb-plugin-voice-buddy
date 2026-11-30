@@ -1296,16 +1296,16 @@ function VoiceOverlaySession({ request }: { request: VoiceLaunchRequest }) {
   const miniOrbClass = !wsConnected
     ? "bg-muted-foreground/40"
     : muted
-      ? "bg-destructive/80"
+      ? "bg-gradient-to-br from-rose-400 to-red-500 shadow-[0_0_12px_rgba(244,63,94,0.45)]"
       : sessionState === "error"
-        ? "bg-destructive"
+        ? "bg-gradient-to-br from-rose-400 to-amber-400 shadow-[0_0_12px_rgba(244,63,94,0.5)]"
         : sessionState === "speaking"
-          ? "bg-emerald-500 shadow-[0_0_16px_rgba(16,185,129,0.55)] animate-pulse"
+          ? "bg-gradient-to-tr from-sky-400 via-violet-400 to-pink-400 shadow-[0_0_18px_rgba(167,139,250,0.65)] animate-pulse"
           : isCapturingSpeech
-            ? "bg-primary shadow-[0_0_16px_rgba(59,130,246,0.6)] animate-pulse"
-            : sessionState === "thinking" || sessionState === "transcribing"
-              ? "bg-amber-400 animate-pulse"
-              : "bg-primary/85 shadow-[0_0_12px_rgba(59,130,246,0.35)]";
+            ? "bg-gradient-to-tr from-cyan-400 via-teal-300 to-indigo-400 shadow-[0_0_18px_rgba(45,212,191,0.65)] animate-pulse"
+            : sessionState === "thinking" || sessionState === "tool_use" || sessionState === "transcribing"
+              ? "bg-gradient-to-tr from-indigo-400 via-fuchsia-400 to-sky-300 shadow-[0_0_16px_rgba(129,140,248,0.55)] animate-pulse"
+              : "bg-gradient-to-tr from-sky-300 via-purple-300 to-teal-300 shadow-[0_0_14px_rgba(125,211,252,0.5)]";
 
   const miniOverlay = (
     <div
@@ -1318,7 +1318,7 @@ function VoiceOverlaySession({ request }: { request: VoiceLaunchRequest }) {
           ? { left: `${miniPos.x}px`, top: `${miniPos.y}px` }
           : undefined
       }
-      className={`fixed z-50 flex w-[344px] max-w-[calc(100vw-24px)] flex-col overflow-hidden rounded-2xl border border-border/80 bg-card/95 text-foreground shadow-2xl backdrop-blur-xl ${
+      className={`fixed z-50 flex w-[344px] max-w-[calc(100vw-24px)] flex-col overflow-hidden rounded-2xl border border-white/25 bg-card/80 text-foreground shadow-[0_18px_50px_-12px_rgba(0,0,0,0.28)] ring-1 ring-border/50 backdrop-blur-2xl ${
         miniPos ? "" : "bottom-5 right-5"
       }`}
     >
