@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
 import { createPortal } from "react-dom";
 import {
   experimental_ProviderIcon as ProviderIcon,
@@ -32,8 +40,10 @@ import { concatInt16Arrays } from "./audio/wav-encoder.js";
 import {
   CaptionsIcon,
   CloseIcon,
+  ExpandIcon,
   MicIcon,
   MicOffIcon,
+  MinimizeIcon,
   StopSquareIcon,
   ThreadLinkIcon,
   VoiceBuddyIcon,
@@ -83,6 +93,39 @@ const NO_DRAG_REGION_STYLE = {
   WebkitAppRegion: "no-drag",
   appRegion: "no-drag",
 } as CSSProperties;
+
+const MINI_POS_STORAGE_KEY = "bb-voice-buddy:mini-pos:v1";
+const MINI_MARGIN_PX = 12;
+
+interface MiniPosition {
+  x: number;
+  y: number;
+}
+
+function clampMiniPosition(pos: MiniPosition, width: number, height: number): MiniPosition {
+  if (typeof window === "undefined") return pos;
+  const maxX = Math.max(MINI_MARGIN_PX, window.innerWidth - width - MINI_MARGIN_PX);
+  const maxY = Math.max(MINI_MARGIN_PX, window.innerHeight - height - MINI_MARGIN_PX);
+  return {
+    x: Math.min(maxX, Math.max(MINI_MARGIN_PX, Math.round(pos.x))),
+    y: Math.min(maxY, Math.max(MINI_MARGIN_PX, Math.round(pos.y))),
+  };
+}
+
+function loadSavedMiniPosition(): MiniPosition | null {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return null;
+    const raw = window.localStorage.getItem(MINI_POS_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { x?: unknown; y?: unknown };
+    if (typeof parsed.x === "number" && typeof parsed.y === "number" && Number.isFinite(parsed.x) && Number.isFinite(parsed.y)) {
+      return clampMiniPosition({ x: parsed.x, y: parsed.y }, 344, 180);
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
 
 function detectMacElectronApp(): boolean {
   if (typeof navigator === "undefined") return false;
@@ -176,6 +219,8 @@ function VoiceOverlaySession({ request }: { request: VoiceLaunchRequest }) {
   const [muted, setMuted] = useState(false);
   const [isCapturingSpeech, setIsCapturingSpeech] = useState(false);
   const [showCaptions, setShowCaptions] = useState(true);
+  const [minimized, setMinimized] = useState(false);
+  const [miniPos, setMiniPos] = useState<MiniPosition | null>(() => loadSavedMiniPosition());
   const [captions, setCaptions] = useState<CaptionEntry[]>([]);
   const [bannerNotice, setBannerNotice] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
@@ -196,6 +241,7 @@ function VoiceOverlaySession({ request }: { request: VoiceLaunchRequest }) {
   const turnGenRef = useRef(1);
   const utteranceSeqRef = useRef(1);
   const captionsEndRef = useRef<HTMLDivElement | null>(null);
+  const miniCardRef = useRef<HTMLDivElement | null>(null);
   const sessionStateRef = useRef<VoiceSessionState>("idle");
   sessionStateRef.current = sessionState;
 
@@ -643,17 +689,79 @@ function VoiceOverlaySession({ request }: { request: VoiceLaunchRequest }) {
     }
   }, [muted]);
 
+  // Keep floating mini-widget clamped inside viewport on window resize
   useEffect(() => {
+    if (!minimized || !miniPos) return;
+    const onResize = () => {
+      const rect = miniCardRef.current?.getBoundingClientRect();
+      const w = rect?.width ?? 344;
+      const h = rect?.height ?? 180;
+      setMiniPos((prev) => (prev ? clampMiniPosition(prev, w, h) : prev));
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, [minimized, miniPos]);
+
+  const handleMiniDragStart = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest("button, select, input, a")) return;
+    const card = miniCardRef.current;
+    if (!card) return;
+
+    e.preventDefault();
+    const rect = card.getBoundingClientRect();
+    const offsetX = e.clientX - rect.left;
+    const offsetY = e.clientY - rect.top;
+    let latestPos: MiniPosition = clampMiniPosition(
+      { x: rect.left, y: rect.top },
+      rect.width,
+      rect.height,
+    );
+    setMiniPos(latestPos);
+
+    const onPointerMove = (moveEvent: PointerEvent) => {
+      latestPos = clampMiniPosition(
+        { x: moveEvent.clientX - offsetX, y: moveEvent.clientY - offsetY },
+        rect.width,
+        rect.height,
+      );
+      setMiniPos(latestPos);
+    };
+
+    const onPointerUp = () => {
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerUp);
+      try {
+        window.localStorage?.setItem(MINI_POS_STORAGE_KEY, JSON.stringify(latestPos));
+      } catch {
+        // ignore storage errors
+      }
+    };
+
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onPointerUp);
+  }, []);
+
+  useEffect(() => {
+    // When minimized into the floating widget, don't hijack keyboard shortcuts (Esc/M/Space)
+    // so the user can type, edit, and dismiss BB dialogs freely while talking.
+    if (minimized) return;
+
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
         handleClose();
         return;
       }
+      const target = e.target as HTMLElement | null;
       if (
-        e.target instanceof HTMLInputElement ||
-        e.target instanceof HTMLTextAreaElement ||
-        e.target instanceof HTMLSelectElement
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target instanceof HTMLSelectElement ||
+        target?.isContentEditable
       ) {
         return;
       }
@@ -686,7 +794,7 @@ function VoiceOverlaySession({ request }: { request: VoiceLaunchRequest }) {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
     };
-  }, [handleClose, inputMode, startPttHold, stopPttHold]);
+  }, [handleClose, inputMode, minimized, startPttHold, stopPttHold]);
 
   const activeProvider = useMemo(() => {
     const providerId = request.selection?.providerId;
@@ -885,6 +993,17 @@ function VoiceOverlaySession({ request }: { request: VoiceLaunchRequest }) {
             variant="outline"
             size="sm"
             className="h-8 gap-1.5 rounded-md px-2.5 text-xs font-medium"
+            aria-label="Minimize Voice Buddy"
+            onClick={() => setMinimized(true)}
+          >
+            <MinimizeIcon className="size-3.5" />
+            <span>Mini</span>
+          </Button>
+
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-8 gap-1.5 rounded-md px-2.5 text-xs font-medium"
             aria-label="Close Voice Buddy"
             onClick={handleClose}
           >
@@ -1007,7 +1126,7 @@ function VoiceOverlaySession({ request }: { request: VoiceLaunchRequest }) {
                   className="h-6 rounded-full px-2.5 text-[11px]"
                   onClick={() => {
                     navigate.toThread(boundThreadId);
-                    handleClose();
+                    setMinimized(true);
                   }}
                 >
                   Open thread
@@ -1109,11 +1228,11 @@ function VoiceOverlaySession({ request }: { request: VoiceLaunchRequest }) {
                 className="h-10 gap-2 rounded-full px-4 text-sm font-medium"
                 onClick={() => {
                   navigate.toThread(boundThreadId);
-                  handleClose();
+                  setMinimized(true);
                 }}
               >
                 <ThreadLinkIcon className="size-4" />
-                <span>Back to thread</span>
+                <span>Minimize to thread</span>
               </Button>
             )}
 
@@ -1173,6 +1292,198 @@ function VoiceOverlaySession({ request }: { request: VoiceLaunchRequest }) {
     </div>
   );
 
+  const lastCaption = captions.length > 0 ? captions[captions.length - 1] : null;
+  const miniOrbClass = !wsConnected
+    ? "bg-muted-foreground/40"
+    : muted
+      ? "bg-destructive/80"
+      : sessionState === "error"
+        ? "bg-destructive"
+        : sessionState === "speaking"
+          ? "bg-emerald-500 shadow-[0_0_16px_rgba(16,185,129,0.55)] animate-pulse"
+          : isCapturingSpeech
+            ? "bg-primary shadow-[0_0_16px_rgba(59,130,246,0.6)] animate-pulse"
+            : sessionState === "thinking" || sessionState === "transcribing"
+              ? "bg-amber-400 animate-pulse"
+              : "bg-primary/85 shadow-[0_0_12px_rgba(59,130,246,0.35)]";
+
+  const miniOverlay = (
+    <div
+      {...portalScopeProps}
+      ref={miniCardRef}
+      role="region"
+      aria-label="BB Voice Buddy mini player"
+      style={
+        miniPos
+          ? { left: `${miniPos.x}px`, top: `${miniPos.y}px` }
+          : undefined
+      }
+      className={`fixed z-50 flex w-[344px] max-w-[calc(100vw-24px)] flex-col overflow-hidden rounded-2xl border border-border/80 bg-card/95 text-foreground shadow-2xl backdrop-blur-xl ${
+        miniPos ? "" : "bottom-5 right-5"
+      }`}
+    >
+      {/* Draggable mini header */}
+      <div
+        onPointerDown={handleMiniDragStart}
+        className="flex cursor-grab select-none items-center justify-between gap-2.5 border-b border-border/60 px-3 py-2.5 active:cursor-grabbing"
+      >
+        <div className="flex min-w-0 items-center gap-2.5">
+          <button
+            type="button"
+            aria-label={canInterrupt ? "Stop speaking" : "BB Voice Buddy status"}
+            onClick={() => {
+              if (canInterrupt) {
+                handleInterrupt("user_stop");
+              }
+            }}
+            className="relative flex size-8 shrink-0 items-center justify-center rounded-full bg-background/80 ring-1 ring-border/70"
+          >
+            <span className={`size-4 rounded-full transition-all ${miniOrbClass}`} />
+          </button>
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5">
+              <span className="truncate text-xs font-semibold tracking-tight">BB Voice Buddy</span>
+              <span className="rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                {effectiveEngine === "gemini-live" ? activeVoice : effectiveTts}
+              </span>
+            </div>
+            <p className="truncate text-[11px] text-muted-foreground">{statusText}</p>
+          </div>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1">
+          <Button
+            variant="ghost"
+            size="icon"
+            className="size-7 rounded-md"
+            aria-label="Expand Voice Buddy"
+            onClick={() => setMinimized(false)}
+          >
+            <ExpandIcon className="size-3.5" />
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon"
+            className="size-7 rounded-md text-muted-foreground hover:text-destructive"
+            aria-label="Close Voice Buddy"
+            onClick={handleClose}
+          >
+            <CloseIcon className="size-3.5" />
+          </Button>
+        </div>
+      </div>
+
+      {/* Compact error strip if any */}
+      {errorBanner && (
+        <div className="flex items-center justify-between gap-2 border-b border-destructive/30 bg-destructive/10 px-3 py-1.5 text-[11px] text-destructive">
+          <span className="min-w-0 flex-1 truncate">{errorBanner}</span>
+          <button
+            type="button"
+            onClick={() => setErrorBanner(null)}
+            className="shrink-0 font-medium underline-offset-2 hover:underline"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {/* Compact non-blocking background BB Agent delegation strip */}
+      {delegation.active && (
+        <div
+          role="status"
+          aria-label="Background BB Agent Task"
+          className="flex items-center justify-between gap-2 border-b border-primary/25 bg-primary/10 px-3 py-1.5 text-[11px]"
+        >
+          <div className="flex min-w-0 items-center gap-1.5">
+            <span className="size-1.5 shrink-0 animate-ping rounded-full bg-primary" />
+            <span className="shrink-0 font-semibold text-primary">BB Agent</span>
+            <span className="truncate text-foreground/90">
+              {delegation.toolLabel || delegation.taskSummary || "Working…"}
+            </span>
+            <span className="shrink-0 tabular-nums text-muted-foreground">
+              {delegationElapsedSec}s
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={handleCancelDelegation}
+            className="shrink-0 rounded-full bg-destructive px-2 py-0.5 text-[10px] font-semibold text-destructive-foreground hover:opacity-90"
+          >
+            Stop
+          </button>
+        </div>
+      )}
+
+      {/* Compact live caption preview (latest utterance) */}
+      {showCaptions && lastCaption && (
+        <div className="border-b border-border/50 bg-background/40 px-3 py-2 text-xs">
+          <p
+            className={`line-clamp-2 break-words ${
+              lastCaption.role === "user" ? "text-muted-foreground" : "text-foreground"
+            }`}
+          >
+            <span className="mr-1 font-semibold uppercase tracking-wide opacity-70">
+              {lastCaption.role === "user" ? "You:" : "AI:"}
+            </span>
+            {lastCaption.text.replace(/```[\s\S]*?```/g, "[code snippet in thread]")}
+          </p>
+        </div>
+      )}
+
+      {/* Compact controls bar */}
+      <div className="flex items-center justify-between gap-2 px-3 py-2">
+        <div className="flex items-center gap-1.5">
+          <Button
+            variant={muted ? "destructive" : "secondary"}
+            size="sm"
+            className="h-8 gap-1.5 rounded-full px-3 text-xs font-medium"
+            aria-label={muted ? "Unmute microphone" : "Mute microphone"}
+            onClick={() => setMuted((prev) => !prev)}
+          >
+            {muted ? <MicOffIcon className="size-3.5" /> : <MicIcon className="size-3.5" />}
+            <span>{muted ? "Unmute" : "Mute"}</span>
+          </Button>
+
+          {inputMode === "push-to-talk" && (
+            <Button
+              variant={isCapturingSpeech ? "default" : "outline"}
+              size="sm"
+              className="h-8 select-none rounded-full px-3 text-xs font-medium"
+              onPointerDown={startPttHold}
+              onPointerUp={stopPttHold}
+              onPointerLeave={stopPttHold}
+              onPointerCancel={stopPttHold}
+            >
+              {isCapturingSpeech ? "Listening…" : "Hold to talk"}
+            </Button>
+          )}
+
+          {canInterrupt && (
+            <Button
+              variant="destructive"
+              size="sm"
+              className="h-8 gap-1 rounded-full px-2.5 text-xs font-medium"
+              onClick={() => handleInterrupt("user_stop")}
+            >
+              <StopSquareIcon className="size-3" />
+              <span>Stop</span>
+            </Button>
+          )}
+        </div>
+
+        <Button
+          variant="outline"
+          size="sm"
+          className="h-8 gap-1.5 rounded-full px-3 text-xs font-medium"
+          onClick={() => setMinimized(false)}
+        >
+          <ExpandIcon className="size-3.5" />
+          <span>Expand</span>
+        </Button>
+      </div>
+    </div>
+  );
+
   if (typeof document === "undefined") return null;
-  return createPortal(overlay, document.body);
+  return createPortal(minimized ? miniOverlay : overlay, document.body);
 }

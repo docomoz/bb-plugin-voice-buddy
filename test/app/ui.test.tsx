@@ -149,4 +149,40 @@ describe("app UI slots & Guided Setup Studio", () => {
 
     slot.lifecycle.unmount();
   });
+
+  it("toggles VoiceOverlay between fullscreen dialog and floating mini player without closing the session", async () => {
+    const app = await loadPluginApp(() => import("../../app.js"));
+    const overlaySlot = app.appOverlays[0]!;
+
+    voiceBus.open({
+      scope: { kind: "thread", threadId: "th_mini_1" },
+      selection: { providerId: "codex", model: "gpt-5" },
+    });
+
+    const slot = renderSlot(overlaySlot, {}, {
+      rpc: {
+        getConfigStatus: () => makeConfigStatus({ voicePreset: "gemini-live", voiceEngine: "gemini-live", effectiveEngine: "gemini-live" }),
+      },
+    });
+
+    // Starts fullscreen with Minimize button
+    await slot.findByRole("dialog", { name: /BB Voice Buddy/i });
+    const miniBtn = await slot.findByRole("button", { name: /Minimize Voice Buddy/i });
+    fireEvent.click(miniBtn);
+
+    // Switches to floating mini player region while session stays open
+    await slot.findByRole("region", { name: /BB Voice Buddy mini player/i });
+    expect(voiceBus.getSnapshot().open).toBe(true);
+
+    // Pressing Escape while minimized must NOT close the active voice session
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(voiceBus.getSnapshot().open).toBe(true);
+
+    // Expand back to fullscreen
+    const expandBtn = await slot.findByRole("button", { name: /Expand Voice Buddy/i });
+    fireEvent.click(expandBtn);
+    await slot.findByRole("dialog", { name: /BB Voice Buddy/i });
+
+    slot.lifecycle.unmount();
+  });
 });
