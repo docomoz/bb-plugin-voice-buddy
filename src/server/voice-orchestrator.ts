@@ -59,7 +59,9 @@ const DUPLICATE_JACCARD_THRESHOLD = 0.72;
 const ANNOUNCEMENT_QUIET_MS = 900;
 const ANNOUNCEMENT_FALLBACK_MS = 4_000;
 const LIVE_SPEECH_RMS_THRESHOLD = 0.025;
-const MAX_GEMINI_LIVE_ROLLOVERS = 1;
+const MAX_GEMINI_LIVE_ROLLOVERS = 2;
+const GEMINI_STABLE_UPTIME_MS = 60_000;
+const GEMINI_GO_AWAY_FORCE_ROLLOVER_MS = 15_000;
 
 export function buildVoiceInput(voicePrompt: string, transcript: string): ThreadSendInput {
   const blocks: ThreadSendInput = [];
@@ -514,6 +516,10 @@ interface VoiceSession {
   liveAssistantText: string;
   liveUtteranceSeq: number;
   liveReconnectAttempts: number;
+  liveConnectedAt: number;
+  liveResumptionHandle: string | null;
+  liveGoAwayPending: boolean;
+  liveGoAwayTimer: ReturnType<typeof setTimeout> | null;
   lastClientSpeechAt: number;
   delegations: DelegationCoordinator;
   pendingLiveAnnouncements: string[];
@@ -604,6 +610,10 @@ export class VoiceOrchestrator {
           liveAssistantText: "",
           liveUtteranceSeq: 1,
           liveReconnectAttempts: 0,
+          liveConnectedAt: 0,
+          liveResumptionHandle: null,
+          liveGoAwayPending: false,
+          liveGoAwayTimer: null,
           lastClientSpeechAt: 0,
           delegations: new DelegationCoordinator(),
           pendingLiveAnnouncements: [],
@@ -977,6 +987,8 @@ export class VoiceOrchestrator {
     session.overrides = { ...(msg.overrides ?? {}) };
     session.clientLocale = msg.clientLocale;
     session.liveReconnectAttempts = 0;
+    session.liveResumptionHandle = null;
+    session.liveGoAwayPending = false;
 
     const boundThreadId =
       msg.scope.kind === "thread" || msg.scope.kind === "queued-message"
@@ -1012,6 +1024,9 @@ export class VoiceOrchestrator {
 
     if (needsReconnectGemini) {
       session.liveReconnectAttempts = 0;
+      if (overrides.voiceId && overrides.voiceId !== prevVoice) {
+        session.liveResumptionHandle = null;
+      }
       await this.configureSessionEngine(session, settings);
       return;
     }
@@ -1077,11 +1092,12 @@ export class VoiceOrchestrator {
     settings: ResolvedVoiceSettings,
     warnings: string[],
   ): Promise<void> {
-    this.teardownGeminiBridge(session, { preserveDelegations: true });
+    this.teardownGeminiBridge(session, { preserveDelegations: true, preserveResumption: true });
     this.setState(session, "idle", "Connecting to Gemini Live…");
 
     const apiKey = getEffectiveGeminiApiKey(settings);
     const voice = session.overrides.voiceId?.trim() || settings.geminiLiveVoice || "Puck";
+    const usedResumptionHandle = session.liveResumptionHandle ?? undefined;
 
     // Grab brief recent thread context so Gemini Live already knows what the thread is about
     let threadContextSummary = "";
@@ -1101,6 +1117,33 @@ export class VoiceOrchestrator {
     session.liveChunkSeq = 0;
     session.liveSpeaking = false;
     session.liveAssistantText = "";
+    session.liveGoAwayPending = false;
+
+    const triggerPlannedRollover = (notice: string): void => {
+      if (session.closed || session.effectiveEngine !== "gemini-live") return;
+      if (session.liveGoAwayTimer) {
+        clearTimeout(session.liveGoAwayTimer);
+        session.liveGoAwayTimer = null;
+      }
+      session.liveGoAwayPending = false;
+      this.bb.log.info(
+        `Gemini Live proactive rollover [${session.sessionId}] (resumable=${Boolean(session.liveResumptionHandle)})`,
+      );
+      void this.getSettings()
+        .then((freshSettings) => {
+          if (session.closed || session.effectiveEngine !== "gemini-live") return;
+          return this.startGeminiLiveForSession(session, freshSettings, [notice]);
+        })
+        .catch(() => {
+          if (!session.closed) {
+            this.fallbackGeminiToCascade(
+              session,
+              settings,
+              "Gemini Live connection rollover failed. Switched to Cascade mode.",
+            );
+          }
+        });
+    };
 
     const bridge = new GeminiLiveBridge(
       {
@@ -1109,12 +1152,14 @@ export class VoiceOrchestrator {
         voice,
         systemPrompt: settings.voiceSystemPrompt,
         threadContextSummary,
+        resumptionHandle: usedResumptionHandle,
         setupTimeoutMs: this.geminiSetupTimeoutMs,
         wsFactory: this.geminiWsFactory,
       },
       {
         onReady: () => {
           if (session.closed || session.geminiBridge !== bridge) return;
+          session.liveConnectedAt = Date.now();
           this.sendJson(session, {
             type: "session.ready",
             sessionId: session.sessionId,
@@ -1128,6 +1173,33 @@ export class VoiceOrchestrator {
           });
           this.setState(session, "listening");
           this.maybeFlushLiveAnnouncements(session, false);
+        },
+
+        onSessionResumptionUpdate: ({ handle, resumable }) => {
+          if (session.closed || session.geminiBridge !== bridge) return;
+          if (resumable && handle) {
+            session.liveResumptionHandle = handle;
+          }
+        },
+
+        onGoAway: (timeLeft) => {
+          if (session.closed || session.geminiBridge !== bridge) return;
+          this.bb.log.info(
+            `Gemini Live goAway received [${session.sessionId}] (timeLeft=${timeLeft ?? "unknown"}, speaking=${session.liveSpeaking})`,
+          );
+          session.liveGoAwayPending = true;
+          if (!session.liveSpeaking) {
+            triggerPlannedRollover("Refreshed live voice session seamlessly");
+            return;
+          }
+          if (!session.liveGoAwayTimer) {
+            session.liveGoAwayTimer = setTimeout(() => {
+              session.liveGoAwayTimer = null;
+              if (!session.closed && session.geminiBridge === bridge && session.liveGoAwayPending) {
+                triggerPlannedRollover("Refreshed live voice session seamlessly");
+              }
+            }, GEMINI_GO_AWAY_FORCE_ROLLOVER_MS);
+          }
         },
 
         onUserTranscript: (text) => {
@@ -1190,6 +1262,12 @@ export class VoiceOrchestrator {
           if (totalChunks === 0) {
             this.setState(session, "listening");
           }
+
+          if (session.liveGoAwayPending) {
+            triggerPlannedRollover("Refreshed live voice session seamlessly");
+            return;
+          }
+
           this.maybeFlushLiveAnnouncements(session, false);
         },
 
@@ -1215,6 +1293,15 @@ export class VoiceOrchestrator {
 
         onError: (message, fatal) => {
           if (session.closed || session.geminiBridge !== bridge) return;
+          // If a stale resumption handle failed during setup, clear it and retry fresh once
+          if (fatal && usedResumptionHandle && !bridge.isReady && session.liveResumptionHandle === usedResumptionHandle) {
+            this.bb.log.warn(
+              `Gemini Live resumption handle rejected [${session.sessionId}] — retrying fresh session without handle`,
+            );
+            session.liveResumptionHandle = null;
+            triggerPlannedRollover("Reconnected live voice stream");
+            return;
+          }
           this.sendJson(session, {
             type: "error",
             code: "LIVE_FAILED",
@@ -1231,22 +1318,35 @@ export class VoiceOrchestrator {
           if (session.geminiBridge !== bridge) return;
           session.geminiBridge = null;
           session.liveSpeaking = false;
+          if (session.liveGoAwayTimer) {
+            clearTimeout(session.liveGoAwayTimer);
+            session.liveGoAwayTimer = null;
+          }
 
           if (session.closed || session.effectiveEngine !== "gemini-live" || !wasSetupDone) {
             return;
           }
 
-          // Transparent 1x live session rollover reconnect (e.g. Google ~15 min session window)
-          if (session.liveReconnectAttempts < MAX_GEMINI_LIVE_ROLLOVERS) {
-            session.liveReconnectAttempts += 1;
+          // Long-lived connection (e.g. Google ~10-min WebSocket rotation) resets quick-drop counter
+          if (session.liveConnectedAt > 0 && Date.now() - session.liveConnectedAt >= GEMINI_STABLE_UPTIME_MS) {
+            session.liveReconnectAttempts = 0;
+          }
+
+          if (session.liveGoAwayPending || session.liveReconnectAttempts < MAX_GEMINI_LIVE_ROLLOVERS) {
+            if (!session.liveGoAwayPending) {
+              session.liveReconnectAttempts += 1;
+            }
+            session.liveGoAwayPending = false;
             this.bb.log.info(
-              `Gemini Live stream closed unexpectedly [${session.sessionId}] — reconnecting (attempt ${session.liveReconnectAttempts})`,
+              `Gemini Live stream closed [${session.sessionId}] — reconnecting (attempt ${session.liveReconnectAttempts}, resumable=${Boolean(session.liveResumptionHandle)})`,
             );
             void this.getSettings()
               .then((freshSettings) => {
                 if (session.closed || session.effectiveEngine !== "gemini-live") return;
                 return this.startGeminiLiveForSession(session, freshSettings, [
-                  "Reconnected live voice stream",
+                  session.liveResumptionHandle
+                    ? "Reconnected live voice stream (context preserved)"
+                    : "Reconnected live voice stream",
                 ]);
               })
               .catch(() => {
@@ -1546,13 +1646,21 @@ export class VoiceOrchestrator {
 
   private teardownGeminiBridge(
     session: VoiceSession,
-    opts?: { preserveDelegations?: boolean },
+    opts?: { preserveDelegations?: boolean; preserveResumption?: boolean },
   ): void {
     if (!opts?.preserveDelegations) {
       session.delegations.cancelAll();
       this.emitDelegationStatus(session);
       session.pendingLiveAnnouncements.length = 0;
     }
+    if (!opts?.preserveResumption) {
+      session.liveResumptionHandle = null;
+    }
+    if (session.liveGoAwayTimer) {
+      clearTimeout(session.liveGoAwayTimer);
+      session.liveGoAwayTimer = null;
+    }
+    session.liveGoAwayPending = false;
     if (session.announcementFallbackTimer) {
       clearTimeout(session.announcementFallbackTimer);
       session.announcementFallbackTimer = null;

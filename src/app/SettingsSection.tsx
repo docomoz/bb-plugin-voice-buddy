@@ -1109,22 +1109,44 @@ export function SettingsSection() {
               />
             </div>
 
-            <div className="flex items-center gap-2.5 pt-4">
-              <input
-                id="vb-barge-in"
-                type="checkbox"
-                checked={status.bargeInEnabled}
-                onChange={(e) =>
-                  void applyPreferences(
-                    { bargeInEnabled: e.target.checked },
-                    e.target.checked ? "Barge-in enabled" : "Barge-in disabled",
-                  )
-                }
-                className="size-4 rounded border-border accent-primary"
-              />
-              <label htmlFor="vb-barge-in" className="font-medium text-foreground">
-                Allow Barge-In Interruption
-              </label>
+            <div className="space-y-2.5 pt-2">
+              <div className="flex items-center gap-2.5">
+                <input
+                  id="vb-barge-in"
+                  type="checkbox"
+                  checked={status.bargeInEnabled}
+                  onChange={(e) =>
+                    void applyPreferences(
+                      { bargeInEnabled: e.target.checked },
+                      e.target.checked ? "Barge-in enabled" : "Barge-in disabled",
+                    )
+                  }
+                  className="size-4 rounded border-border accent-primary"
+                />
+                <label htmlFor="vb-barge-in" className="font-medium text-foreground">
+                  Allow Barge-In Interruption
+                </label>
+              </div>
+
+              <div className="flex items-center gap-2.5">
+                <input
+                  id="vb-live-silence-gate"
+                  type="checkbox"
+                  checked={status.liveSilenceGating}
+                  onChange={(e) =>
+                    void applyPreferences(
+                      { liveSilenceGating: e.target.checked },
+                      e.target.checked
+                        ? "Gemini Live silence gating enabled"
+                        : "Gemini Live silence gating disabled",
+                    )
+                  }
+                  className="size-4 rounded border-border accent-primary"
+                />
+                <label htmlFor="vb-live-silence-gate" className="font-medium text-foreground">
+                  Gemini Live Silence Gating (saves audio tokens on pauses)
+                </label>
+              </div>
             </div>
           </div>
 

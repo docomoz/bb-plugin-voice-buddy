@@ -34,7 +34,7 @@ const DEFAULT_TEST_TEXT =
 const SECRET_KEY_SET = new Set<string>(SECRET_KEY_NAMES);
 
 function coercePreferenceValue(key: string, rawValue: string): unknown {
-  if (key === "bargeInEnabled") {
+  if (key === "bargeInEnabled" || key === "liveSilenceGating") {
     if (rawValue === "true" || rawValue === "1" || rawValue === "on") return true;
     if (rawValue === "false" || rawValue === "0" || rawValue === "off") return false;
     throw new PluginCliError(`Invalid boolean value "${rawValue}" for ${key}. Use true or false.`, {

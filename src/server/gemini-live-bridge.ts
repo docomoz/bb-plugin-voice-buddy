@@ -2,6 +2,8 @@ export const GEMINI_LIVE_WS_URL =
   "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 
 export const DEFAULT_GEMINI_SETUP_TIMEOUT_MS = 12_000;
+export const DEFAULT_CONTEXT_COMPRESSION_TRIGGER_TOKENS = 24_000;
+export const DEFAULT_CONTEXT_COMPRESSION_TARGET_TOKENS = 12_000;
 
 export interface MinimalWebSocket {
   readonly readyState: number;
@@ -27,6 +29,8 @@ export interface GeminiLiveCallbacks {
   onTurnComplete: () => void;
   onInterrupted: () => void;
   onToolCall: (call: GeminiToolCall) => Promise<Record<string, unknown>>;
+  onSessionResumptionUpdate?: (update: { handle?: string; resumable: boolean }) => void;
+  onGoAway?: (timeLeft?: string) => void;
   onError: (message: string, fatal: boolean) => void;
   onClose: (code: number, reason: string, wasSetupDone: boolean) => void;
 }
@@ -37,6 +41,11 @@ export interface GeminiLiveSessionOptions {
   voice: string;
   systemPrompt: string;
   threadContextSummary?: string;
+  resumptionHandle?: string;
+  enableContextCompression?: boolean;
+  enableSessionResumption?: boolean;
+  compressionTriggerTokens?: number;
+  compressionTargetTokens?: number;
   setupTimeoutMs?: number;
   wsFactory?: WebSocketFactory;
 }
@@ -77,6 +86,11 @@ export function buildGeminiLiveSetupMessage(opts: {
   systemPrompt: string;
   threadContextSummary?: string;
   includeTools?: boolean;
+  resumptionHandle?: string;
+  enableContextCompression?: boolean;
+  enableSessionResumption?: boolean;
+  compressionTriggerTokens?: number;
+  compressionTargetTokens?: number;
 }) {
   const setup: Record<string, unknown> = {
     model: normalizeGeminiModelName(opts.model),
@@ -100,6 +114,24 @@ export function buildGeminiLiveSetupMessage(opts: {
     inputAudioTranscription: {},
     outputAudioTranscription: {},
   };
+
+  if (opts.enableContextCompression !== false) {
+    setup.contextWindowCompression = {
+      triggerTokens: String(
+        opts.compressionTriggerTokens ?? DEFAULT_CONTEXT_COMPRESSION_TRIGGER_TOKENS,
+      ),
+      slidingWindow: {
+        targetTokens: String(
+          opts.compressionTargetTokens ?? DEFAULT_CONTEXT_COMPRESSION_TARGET_TOKENS,
+        ),
+      },
+    };
+  }
+
+  if (opts.enableSessionResumption !== false) {
+    const trimmedHandle = opts.resumptionHandle?.trim();
+    setup.sessionResumption = trimmedHandle ? { handle: trimmedHandle } : {};
+  }
 
   if (opts.includeTools !== false) {
     setup.tools = [
@@ -215,6 +247,11 @@ export class GeminiLiveBridge {
         voice: this.opts.voice,
         systemPrompt: this.opts.systemPrompt,
         threadContextSummary: this.opts.threadContextSummary,
+        resumptionHandle: this.opts.resumptionHandle,
+        enableContextCompression: this.opts.enableContextCompression,
+        enableSessionResumption: this.opts.enableSessionResumption,
+        compressionTriggerTokens: this.opts.compressionTriggerTokens,
+        compressionTargetTokens: this.opts.compressionTargetTokens,
       });
       this.sendRawJson(setupPayload);
     });
@@ -371,6 +408,29 @@ export class GeminiLiveBridge {
       this.clearSetupTimer();
       this.setupDone = true;
       this.callbacks.onReady();
+      return;
+    }
+
+    if (msg.sessionResumptionUpdate && typeof msg.sessionResumptionUpdate === "object") {
+      const upd = msg.sessionResumptionUpdate as {
+        newHandle?: unknown;
+        resumable?: unknown;
+      };
+      const handle =
+        typeof upd.newHandle === "string" && upd.newHandle.trim()
+          ? upd.newHandle.trim()
+          : undefined;
+      const resumable = upd.resumable !== false && Boolean(handle);
+      this.callbacks.onSessionResumptionUpdate?.({ handle, resumable });
+      return;
+    }
+
+    if (msg.goAway && typeof msg.goAway === "object") {
+      const timeLeft =
+        typeof (msg.goAway as { timeLeft?: unknown }).timeLeft === "string"
+          ? (msg.goAway as { timeLeft: string }).timeLeft
+          : undefined;
+      this.callbacks.onGoAway?.(timeLeft);
       return;
     }
 

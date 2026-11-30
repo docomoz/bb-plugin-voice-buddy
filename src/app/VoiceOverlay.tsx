@@ -26,6 +26,7 @@ import type { VoiceBuddyRpcContract, VoiceInfo } from "../shared/rpc.js";
 import { VoiceOrb } from "./VoiceOrb.js";
 import { MicrophoneCapture } from "./audio/audio-capture.js";
 import { VoiceAudioPlayer } from "./audio/audio-player.js";
+import { LiveSilenceGate } from "./audio/live-silence-gate.js";
 import { VadController } from "./audio/vad.js";
 import { concatInt16Arrays } from "./audio/wav-encoder.js";
 import {
@@ -172,6 +173,7 @@ function VoiceOverlaySession({ request }: { request: VoiceLaunchRequest }) {
   const wsRef = useRef<VoiceWsClient | null>(null);
   const captureRef = useRef<MicrophoneCapture | null>(null);
   const vadRef = useRef<VadController | null>(null);
+  const liveGateRef = useRef<LiveSilenceGate | null>(null);
   const playerRef = useRef<VoiceAudioPlayer | null>(null);
   const micRmsRef = useRef(0);
   const turnGenRef = useRef(1);
@@ -213,6 +215,11 @@ function VoiceOverlaySession({ request }: { request: VoiceLaunchRequest }) {
           silenceMs: res.vadSilenceMs,
           bargeInEnabled: res.bargeInEnabled,
           maxUtteranceMs: res.effectiveStt === "yandex" ? 26_000 : 55_000,
+        });
+        liveGateRef.current?.updateConfig({
+          enabled: res.liveSilenceGating,
+          sensitivity: res.vadSensitivity,
+          bargeInEnabled: res.bargeInEnabled,
         });
       })
       .catch(() => {});
@@ -527,6 +534,24 @@ function VoiceOverlaySession({ request }: { request: VoiceLaunchRequest }) {
     wsRef.current = ws;
     ws.connect();
 
+    const liveGate = new LiveSilenceGate(
+      {
+        enabled: true,
+        sensitivity: 3.0,
+        bargeInEnabled: bargeInRef.current,
+        batchFrames: LIVE_BATCH_FRAMES,
+      },
+      {
+        onAudioChunk: (pcm16) => {
+          ws.sendLivePcm16Chunk(pcm16);
+        },
+        onPauseStream: () => {
+          ws.sendJson({ type: "live.audio_end" });
+        },
+      },
+    );
+    liveGateRef.current = liveGate;
+
     const capture = new MicrophoneCapture();
     captureRef.current = capture;
     void capture
@@ -536,21 +561,18 @@ function VoiceOverlaySession({ request }: { request: VoiceLaunchRequest }) {
 
           if (engineRef.current === "gemini-live") {
             if (mutedRef.current) return;
-            if (inputModeRef.current === "push-to-talk" && !livePttHeldRef.current) {
+            if (inputModeRef.current === "push-to-talk") {
+              if (!livePttHeldRef.current) return;
+              liveBatchRef.current.push(pcm16);
+              if (liveBatchRef.current.length >= LIVE_BATCH_FRAMES) {
+                const merged = concatInt16Arrays(liveBatchRef.current);
+                liveBatchRef.current = [];
+                ws.sendLivePcm16Chunk(merged);
+              }
               return;
             }
-            // Honor bargeInEnabled === false by sending silence frames during playback
-            // so Gemini's server VAD clock stays continuous without speaker self-interruption.
-            const frameToSend =
-              !bargeInRef.current && player.isPlaying
-                ? new Int16Array(pcm16.length)
-                : pcm16;
-            liveBatchRef.current.push(frameToSend);
-            if (liveBatchRef.current.length >= LIVE_BATCH_FRAMES) {
-              const merged = concatInt16Arrays(liveBatchRef.current);
-              liveBatchRef.current = [];
-              ws.sendLivePcm16Chunk(merged);
-            }
+            // Hands-Free Gemini Live: client-side silence gating with 300ms pre-roll
+            liveGate.processFrame(pcm16, rms, player.isPlaying);
             return;
           }
 
@@ -571,12 +593,14 @@ function VoiceOverlaySession({ request }: { request: VoiceLaunchRequest }) {
 
     return () => {
       capture.stop();
+      liveGate.reset();
       ws.close();
       player.dispose();
       captureRef.current = null;
       wsRef.current = null;
       playerRef.current = null;
       vadRef.current = null;
+      liveGateRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pluginId, request.launchId]);
@@ -587,6 +611,7 @@ function VoiceOverlaySession({ request }: { request: VoiceLaunchRequest }) {
       setIsCapturingSpeech(false);
       livePttHeldRef.current = false;
       liveBatchRef.current = [];
+      liveGateRef.current?.reset({ notifyPause: true });
     }
   }, [inputMode]);
 
@@ -597,6 +622,7 @@ function VoiceOverlaySession({ request }: { request: VoiceLaunchRequest }) {
       setIsCapturingSpeech(false);
       livePttHeldRef.current = false;
       liveBatchRef.current = [];
+      liveGateRef.current?.reset({ notifyPause: true });
     }
   }, [muted]);
 

@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { LiveSilenceGate } from "../../src/app/audio/live-silence-gate.js";
 import { VAD_FRAME_SAMPLES, VadController } from "../../src/app/audio/vad.js";
 import { parseWavHeader } from "../../src/server/audio/wav.js";
 
@@ -88,5 +89,55 @@ describe("app/audio/vad", () => {
     for (let i = 0; i < 20; i++) vad.processFrame(quiet.pcm, quiet.rms);
     expect(onUtteranceReady).toHaveBeenCalledTimes(1);
     expect(onUtteranceReady.mock.calls[0]![1].triggeredBargeIn).toBe(true);
+  });
+
+  it("LiveSilenceGate suppresses silence, flushes 300ms pre-roll on speech start, and emits onPauseStream after hangover", () => {
+    const sentChunks: Int16Array[] = [];
+    const onPauseStream = vi.fn();
+
+    const gate = new LiveSilenceGate(
+      {
+        enabled: true,
+        sensitivity: 3.0,
+        bargeInEnabled: true,
+        hangoverMs: 400, // 20 frames for fast test
+        preRollFrames: 15, // 300ms
+        batchFrames: 5,
+      },
+      {
+        onAudioChunk: (pcm) => sentChunks.push(pcm),
+        onPauseStream,
+      },
+    );
+
+    const quiet = makeFrame(0.004);
+    const speech = makeFrame(0.08);
+
+    // 25 silent frames -> calibration + ring buffer filled, ZERO frames sent to Gemini!
+    for (let i = 0; i < 25; i++) gate.processFrame(quiet.pcm, quiet.rms, false);
+    expect(sentChunks).toHaveLength(0);
+    expect(gate.isStreaming).toBe(false);
+
+    // 2 speech frames (40ms) -> immediate wake-up with full 15-frame (300ms) pre-roll flushed!
+    gate.processFrame(speech.pcm, speech.rms, false);
+    gate.processFrame(speech.pcm, speech.rms, false);
+    expect(gate.isStreaming).toBe(true);
+    expect(sentChunks).toHaveLength(1);
+    expect(sentChunks[0]!.length).toBe(15 * VAD_FRAME_SAMPLES);
+
+    // 5 more speech frames -> 1 regular 100ms batch sent
+    for (let i = 0; i < 5; i++) gate.processFrame(speech.pcm, speech.rms, false);
+    expect(sentChunks).toHaveLength(2);
+    expect(sentChunks[1]!.length).toBe(5 * VAD_FRAME_SAMPLES);
+
+    // 20 silent frames (400ms hangover) -> gate pauses and signals audioStreamEnd
+    for (let i = 0; i < 20; i++) gate.processFrame(quiet.pcm, quiet.rms, false);
+    expect(gate.isStreaming).toBe(false);
+    expect(onPauseStream).toHaveBeenCalledTimes(1);
+
+    // Further silence sends zero additional chunks
+    const countAfterPause = sentChunks.length;
+    for (let i = 0; i < 20; i++) gate.processFrame(quiet.pcm, quiet.rms, false);
+    expect(sentChunks).toHaveLength(countAfterPause);
   });
 });

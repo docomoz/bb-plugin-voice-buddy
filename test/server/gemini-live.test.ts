@@ -146,12 +146,20 @@ describe("server/gemini-live hybrid engine & DelegationCoordinator", () => {
     upstream!.triggerOpen();
     expect(upstream!.sent).toHaveLength(1);
     const setupMsg = JSON.parse(upstream!.sent[0]!) as {
-      setup: { model: string; tools: Array<{ functionDeclarations: Array<{ name: string }> }> };
+      setup: {
+        model: string;
+        tools: Array<{ functionDeclarations: Array<{ name: string }> }>;
+        contextWindowCompression?: { triggerTokens?: string; slidingWindow?: { targetTokens?: string } };
+        sessionResumption?: Record<string, unknown>;
+      };
     };
     const toolNames = setupMsg.setup.tools[0]!.functionDeclarations.map((d) => d.name);
     expect(toolNames).toContain("ask_bb_agent");
     expect(toolNames).toContain("get_bb_thread_status");
     expect(toolNames).toContain("cancel_bb_agent_task");
+    expect(setupMsg.setup.contextWindowCompression?.triggerTokens).toBe("24000");
+    expect(setupMsg.setup.contextWindowCompression?.slidingWindow?.targetTokens).toBe("12000");
+    expect(setupMsg.setup.sessionResumption).toEqual({});
 
     upstream!.triggerServerJson({ setupComplete: {} });
     await flush();
@@ -496,6 +504,96 @@ describe("server/gemini-live hybrid engine & DelegationCoordinator", () => {
     ).toBe(true);
 
     expect(typeof GeminiLiveBridge).toBe("function");
+
+    await clientSocket.close();
+    orchestrator.dispose();
+    await harness.lifecycle.dispose();
+  });
+
+  it("saves sessionResumptionUpdate handle, rolls over seamlessly after goAway on turnComplete, and forwards handle in next setup", async () => {
+    const sockets: FakeUpstreamWebSocket[] = [];
+
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "voice-buddy",
+      sdk: {
+        threads: {
+          output: async () => ({ output: "Context" }),
+        },
+      },
+    });
+
+    const settings = normalizeSettings({
+      voiceEngine: "gemini-live",
+      geminiApiKey: "AIza-fake-key",
+    });
+
+    const orchestrator = new VoiceOrchestrator(bb, async () => settings, {
+      geminiWsFactory: (url) => {
+        const ws = new FakeUpstreamWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+    });
+
+    bb.http.experimental_websocket("/ws", () => orchestrator.createWebSocketHandlers(), {
+      auth: "local",
+    });
+
+    const clientSocket = await harness.behavior.experimental_openWebSocket("/ws");
+    await clientSocket.receive(
+      JSON.stringify({
+        type: "session.start",
+        scope: { kind: "thread", threadId: "th_resume" },
+      }),
+    );
+    await flush();
+
+    expect(sockets).toHaveLength(1);
+    sockets[0]!.triggerOpen();
+    sockets[0]!.triggerServerJson({ setupComplete: {} });
+    await flush();
+
+    // Server delivers a fresh resumption handle
+    sockets[0]!.triggerServerJson({
+      sessionResumptionUpdate: { newHandle: "resume-handle-abc123", resumable: true },
+    });
+    await flush();
+
+    // Assistant starts speaking
+    sockets[0]!.triggerServerJson({
+      serverContent: {
+        modelTurn: {
+          parts: [
+            {
+              inlineData: {
+                mimeType: "audio/pcm;rate=24000",
+                data: Buffer.from(new Uint8Array([1, 2, 3, 4])).toString("base64"),
+              },
+            },
+          ],
+        },
+      },
+    });
+    await flush();
+
+    // Google sends goAway mid-sentence -> MUST wait for turnComplete so we don't cut off speech!
+    sockets[0]!.triggerServerJson({ goAway: { timeLeft: "55s" } });
+    await flush();
+    expect(sockets).toHaveLength(1);
+
+    // Assistant finishes sentence -> proactive rollover opens socket #2 with saved handle!
+    sockets[0]!.triggerServerJson({ serverContent: { turnComplete: true } });
+    await flush(12);
+
+    expect(sockets).toHaveLength(2);
+    sockets[1]!.triggerOpen();
+    const secondSetup = JSON.parse(sockets[1]!.sent[0]!) as {
+      setup: { sessionResumption?: { handle?: string } };
+    };
+    expect(secondSetup.setup.sessionResumption?.handle).toBe("resume-handle-abc123");
+
+    sockets[1]!.triggerServerJson({ setupComplete: {} });
+    await flush();
 
     await clientSocket.close();
     orchestrator.dispose();

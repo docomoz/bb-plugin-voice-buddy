@@ -21,6 +21,7 @@ function makeConfigStatus(overrides: Partial<ConfigStatusOutput> = {}): ConfigSt
     language: "auto",
     inputMode: "hands-free",
     bargeInEnabled: true,
+    liveSilenceGating: true,
     speechSpeed: 1.05,
     vadSensitivity: 3.0,
     vadSilenceMs: 700,
