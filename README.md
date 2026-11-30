@@ -10,6 +10,12 @@ Keep talking while reading diffs, running commands, or editing inside your BB th
 
 ![BB Voice Buddy floating Liquid Glass mini player over a BB thread](./screenshots/mini-player.png)
 
+## Mobile Web Support
+
+Works seamlessly on mobile browsers with responsive touch controls in both fullscreen voice mode and floating mini-player mode over your thread:
+
+![BB Voice Buddy on mobile — fullscreen dark overlay and light floating mini player](./screenshots/mobile-view.png)
+
 ## Highlights
 
 - **WebGL 3D Iridescent Audio Orb:** Custom GPU shader with dynamic floating hues, dual-layer refracted silk caustics, acoustic pulse ripples, and seamless phase handoff between fullscreen and floating mini player.

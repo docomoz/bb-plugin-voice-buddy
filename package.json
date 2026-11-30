@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-voice-buddy",
-  "version": "0.1.9",
+  "version": "0.1.10",
   "description": "Talk aloud with any BB coding agent in a full-duplex voice overlay with Gemini Live and cloud or local speech engines.",
   "type": "module",
   "license": "MIT",
@@ -59,6 +59,7 @@
     "screenshots": [
       "./screenshots/voice-overlay.png",
       "./screenshots/mini-player.png",
+      "./screenshots/mobile-view.png",
       "./screenshots/guided-setup.png"
     ]
   },
