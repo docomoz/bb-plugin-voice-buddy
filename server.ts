@@ -68,30 +68,42 @@ export default async function plugin(bb: BbPluginApi) {
     return cachedSettings;
   };
 
-  const updatePreferences = async (patch: VoicePreferencesPatch): Promise<ConfigStatusOutput> => {
-    const current = await loadPreferences();
-    const nextPrefs = mergeVoicePreferences(current, patch);
-    await bb.storage.kv.set(PREFERENCES_KV_KEY, nextPrefs);
-    cachedPreferences = nextPrefs;
-    cachedSettings = normalizeSettings({
-      ...cachedPreferences,
-      ...cachedSecrets,
-    });
-    bb.rpc.experimental_invalidate(["voice-buddy:config"]);
-    return buildConfigStatus(cachedSettings, bb.pluginId);
+  let prefsMutationChain: Promise<void> = Promise.resolve();
+  const runSerializedPrefsWrite = <T>(fn: () => Promise<T>): Promise<T> => {
+    const result = prefsMutationChain.then(fn, fn);
+    prefsMutationChain = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
   };
 
-  const resetPreferences = async (): Promise<ConfigStatusOutput> => {
-    const nextPrefs: VoicePreferences = { ...DEFAULT_VOICE_PREFERENCES };
-    await bb.storage.kv.set(PREFERENCES_KV_KEY, nextPrefs);
-    cachedPreferences = nextPrefs;
-    cachedSettings = normalizeSettings({
-      ...cachedPreferences,
-      ...cachedSecrets,
+  const updatePreferences = (patch: VoicePreferencesPatch): Promise<ConfigStatusOutput> =>
+    runSerializedPrefsWrite(async () => {
+      const current = await loadPreferences();
+      const nextPrefs = mergeVoicePreferences(current, patch);
+      await bb.storage.kv.set(PREFERENCES_KV_KEY, nextPrefs);
+      cachedPreferences = nextPrefs;
+      cachedSettings = normalizeSettings({
+        ...cachedPreferences,
+        ...cachedSecrets,
+      });
+      bb.rpc.experimental_invalidate(["voice-buddy:config"]);
+      return buildConfigStatus(cachedSettings, bb.pluginId);
     });
-    bb.rpc.experimental_invalidate(["voice-buddy:config"]);
-    return buildConfigStatus(cachedSettings, bb.pluginId);
-  };
+
+  const resetPreferences = (): Promise<ConfigStatusOutput> =>
+    runSerializedPrefsWrite(async () => {
+      const nextPrefs: VoicePreferences = { ...DEFAULT_VOICE_PREFERENCES };
+      await bb.storage.kv.set(PREFERENCES_KV_KEY, nextPrefs);
+      cachedPreferences = nextPrefs;
+      cachedSettings = normalizeSettings({
+        ...cachedPreferences,
+        ...cachedSecrets,
+      });
+      bb.rpc.experimental_invalidate(["voice-buddy:config"]);
+      return buildConfigStatus(cachedSettings, bb.pluginId);
+    });
 
   const setSecretKey = async (
     key: SecretKeyName,

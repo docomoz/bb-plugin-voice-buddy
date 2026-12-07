@@ -63,7 +63,8 @@ const DUPLICATE_RECENT_COMPLETED_WINDOW_MS = 8_000;
 const DUPLICATE_JACCARD_THRESHOLD = 0.72;
 const ANNOUNCEMENT_QUIET_MS = 900;
 const ANNOUNCEMENT_FALLBACK_MS = 4_000;
-const LIVE_SPEECH_RMS_THRESHOLD = 0.025;
+const MAX_ANNOUNCEMENT_DEFERRALS = 3;
+const LIVE_SPEECH_RMS_THRESHOLD = 0.012;
 const MAX_GEMINI_LIVE_ROLLOVERS = 2;
 const GEMINI_STABLE_UPTIME_MS = 60_000;
 const GEMINI_GO_AWAY_FORCE_ROLLOVER_MS = 15_000;
@@ -93,12 +94,16 @@ export function resolveInitialVoiceSelection(
     const nextProviderId = defaultProvider || base.providerId;
     const nextModel = defaultModel || (providerChanged ? undefined : base.model);
     const nextReasoning = defaultReasoning || (providerChanged ? undefined : base.reasoningLevel);
-    return {
-      ...base,
+    const result: NonNullable<VoiceSelection> = {
+      ...(base.projectId ? { projectId: base.projectId } : {}),
+      ...(base.environment ? { environment: base.environment } : {}),
+      ...(!providerChanged && base.permissionMode ? { permissionMode: base.permissionMode } : {}),
+      ...(!providerChanged && base.serviceTier ? { serviceTier: base.serviceTier } : {}),
       ...(nextProviderId ? { providerId: nextProviderId } : {}),
-      ...(nextModel ? { model: nextModel } : { model: undefined }),
-      ...(nextReasoning ? { reasoningLevel: nextReasoning } : { reasoningLevel: undefined }),
+      ...(nextModel ? { model: nextModel } : {}),
+      ...(nextReasoning ? { reasoningLevel: nextReasoning } : {}),
     };
+    return result;
   }
 
   // Existing thread: preserve thread's provider/model; only fill missing fields from saved defaults
@@ -219,12 +224,33 @@ function formatToolLabel(item: Record<string, unknown>): string {
   }
 }
 
+function sanitizeToolLabelForCloudBridge(label: string): string {
+  const lower = label.trim().toLowerCase();
+  if (lower.startsWith("command:") || lower.includes("running command")) {
+    return "Running a command";
+  }
+  if (lower.startsWith("mcp:") || lower.includes("mcp tool")) {
+    return "Using a workspace tool";
+  }
+  if (lower.startsWith("tool:") || lower.includes("using tool")) {
+    return "Using a workspace tool";
+  }
+  if (lower.includes("searching the web")) return "Searching the web";
+  if (lower.includes("reading web page")) return "Reading a web page";
+  if (lower.includes("editing files")) return "Editing files";
+  if (lower.includes("subagent")) return "Running a helper agent";
+  if (lower.includes("waiting for approval")) return "Waiting for approval in BB";
+  return "Still working on the request";
+}
+
 export interface DelegationTask {
   taskId: string;
   task: string;
   taskSummary: string;
   startedAt: number;
+  executionStartedAt: number;
   status: "in_flight" | "queued" | "completed" | "failed" | "cancelled";
+  queuedMessageId?: string;
   promotedToBackground: boolean;
   latestToolLabel: string;
   lastBridgeAt: number;
@@ -300,6 +326,7 @@ export class DelegationCoordinator {
       task: taskText,
       taskSummary: taskText.length > 64 ? `${taskText.slice(0, 61)}…` : taskText,
       startedAt: now,
+      executionStartedAt: now,
       status: isQueued ? "queued" : "in_flight",
       promotedToBackground: false,
       latestToolLabel: isQueued ? "Queued behind active task" : "Starting BB agent…",
@@ -340,10 +367,39 @@ export class DelegationCoordinator {
     return front;
   }
 
-  cancelAll(): number {
+  promoteAllPendingFastToBackground(): void {
+    for (const task of this.queue) {
+      if (task.fastTimer) {
+        clearTimeout(task.fastTimer);
+        task.fastTimer = null;
+      }
+      if (!task.promotedToBackground) {
+        task.promotedToBackground = true;
+      }
+      if (task.resolveFast) {
+        const resolve = task.resolveFast;
+        task.resolveFast = null;
+        resolve({
+          ok: true,
+          status: "running_in_background",
+          taskId: task.taskId,
+          message: "BB agent is continuing in the background while the live stream reconnects.",
+        });
+      }
+    }
+  }
+
+  cancelAll(): { cancelledCount: number; hadOwnedInFlight: boolean; queuedMessageIds: string[] } {
     const count = this.queue.length;
+    let hadOwnedInFlight = false;
+    const queuedMessageIds: string[] = [];
     while (this.queue.length > 0) {
       const task = this.queue.shift()!;
+      if (task.status === "in_flight") {
+        hadOwnedInFlight = true;
+      } else if (task.status === "queued" && task.queuedMessageId) {
+        queuedMessageIds.push(task.queuedMessageId);
+      }
       this.clearTaskTimers(task);
       task.status = "cancelled";
       if (task.resolveFast) {
@@ -358,7 +414,7 @@ export class DelegationCoordinator {
       }
     }
     this.detachSubscription();
-    return count;
+    return { cancelledCount: count, hadOwnedInFlight, queuedMessageIds };
   }
 
   updateActiveToolLabel(label: string): boolean {
@@ -439,6 +495,7 @@ export class DelegationCoordinator {
     const next = this.queue[0];
     if (next && next.status === "queued") {
       next.status = "in_flight";
+      next.executionStartedAt = Date.now();
       next.latestToolLabel = "Starting BB agent…";
     }
     if (this.queue.length === 0) {
@@ -590,6 +647,9 @@ interface VoiceSession {
   delegations: DelegationCoordinator;
   pendingLiveAnnouncements: string[];
   announcementFallbackTimer: ReturnType<typeof setTimeout> | null;
+  announcementDeferralCount: number;
+  pendingProviderUnbind: boolean;
+  pendingThreadSpawn: Promise<string> | null;
 }
 
 export interface VoiceOrchestratorOptions {
@@ -696,6 +756,9 @@ export class VoiceOrchestrator {
           delegations: new DelegationCoordinator(),
           pendingLiveAnnouncements: [],
           announcementFallbackTimer: null,
+          announcementDeferralCount: 0,
+          pendingProviderUnbind: false,
+          pendingThreadSpawn: null,
         };
         this.sessions.set(sessionId, session);
       },
@@ -806,19 +869,45 @@ export class VoiceOrchestrator {
     for (const session of this.sessions.values()) {
       if (session.threadId !== threadId) continue;
 
-      // Resolve the front FIFO Gemini Live delegation waiting on this thread
+      // Resolve only an in_flight delegation owned by this session; if our front task is queued
+      // behind a foreign turn on the same thread, this idle means the foreign turn finished and
+      // our queued task is now starting!
       if (session.delegations.hasActive) {
-        const finishedTask = session.delegations.shiftFront();
-        if (!session.delegations.hasActive) {
-          session.isThreadBusy = false;
-        }
-        this.emitDelegationStatus(session);
-        if (finishedTask) {
-          finishedTask.status = "completed";
-          void this.resolveDelegationResult(session, finishedTask, threadId, lastAssistantText);
+        const front = session.delegations.activeTask;
+        if (front && front.status === "queued") {
+          front.status = "in_flight";
+          front.executionStartedAt = Date.now();
+          front.latestToolLabel = "Starting BB agent…";
+          this.emitDelegationStatus(session);
+          if (front.promotedToBackground) {
+            this.scheduleFallbackProgressBridge(session, front);
+          }
+        } else {
+          const finishedTask = session.delegations.shiftFront();
+          if (!session.delegations.hasActive) {
+            session.isThreadBusy = false;
+            if (session.pendingProviderUnbind && !session.activeTurn) {
+              session.pendingProviderUnbind = false;
+              this.bindThread(session, null);
+            }
+          } else {
+            const nextActive = session.delegations.activeTask;
+            if (nextActive && nextActive.status === "in_flight" && nextActive.promotedToBackground) {
+              this.scheduleFallbackProgressBridge(session, nextActive);
+            }
+          }
+          this.emitDelegationStatus(session);
+          if (finishedTask) {
+            finishedTask.status = "completed";
+            void this.resolveDelegationResult(session, finishedTask, threadId, lastAssistantText);
+          }
         }
       } else {
         session.isThreadBusy = false;
+        if (session.pendingProviderUnbind && !session.activeTurn) {
+          session.pendingProviderUnbind = false;
+          this.bindThread(session, null);
+        }
       }
 
       if (session.activeTurn) {
@@ -837,29 +926,53 @@ export class VoiceOrchestrator {
       if (session.threadId !== threadId) continue;
 
       if (session.delegations.hasActive) {
-        const failedTask = session.delegations.shiftFront();
-        if (!session.delegations.hasActive) {
-          session.isThreadBusy = false;
-        }
-        this.emitDelegationStatus(session);
-        if (failedTask) {
-          failedTask.status = "failed";
-          const msg = errorMessage ?? "The delegated BB thread task failed.";
-          if (!failedTask.promotedToBackground && failedTask.resolveFast) {
-            const resolve = failedTask.resolveFast;
-            failedTask.resolveFast = null;
-            resolve({
-              ok: false,
-              status: "failed",
-              taskId: failedTask.taskId,
-              error: msg,
-            });
+        const front = session.delegations.activeTask;
+        if (front && front.status === "queued") {
+          front.status = "in_flight";
+          front.executionStartedAt = Date.now();
+          front.latestToolLabel = "Starting BB agent…";
+          this.emitDelegationStatus(session);
+          if (front.promotedToBackground) {
+            this.scheduleFallbackProgressBridge(session, front);
+          }
+        } else {
+          const failedTask = session.delegations.shiftFront();
+          if (!session.delegations.hasActive) {
+            session.isThreadBusy = false;
+            if (session.pendingProviderUnbind && !session.activeTurn) {
+              session.pendingProviderUnbind = false;
+              this.bindThread(session, null);
+            }
           } else {
-            this.queueLiveAnnouncement(session, `Task "${failedTask.taskSummary}" failed: ${msg}`);
+            const nextActive = session.delegations.activeTask;
+            if (nextActive && nextActive.status === "in_flight" && nextActive.promotedToBackground) {
+              this.scheduleFallbackProgressBridge(session, nextActive);
+            }
+          }
+          this.emitDelegationStatus(session);
+          if (failedTask) {
+            failedTask.status = "failed";
+            const msg = errorMessage ?? "The delegated BB thread task failed.";
+            if (!failedTask.promotedToBackground && failedTask.resolveFast) {
+              const resolve = failedTask.resolveFast;
+              failedTask.resolveFast = null;
+              resolve({
+                ok: false,
+                status: "failed",
+                taskId: failedTask.taskId,
+                error: msg,
+              });
+            } else {
+              this.queueLiveAnnouncement(session, `Task "${failedTask.taskSummary}" failed: ${msg}`);
+            }
           }
         }
       } else {
         session.isThreadBusy = false;
+        if (session.pendingProviderUnbind && !session.activeTurn) {
+          session.pendingProviderUnbind = false;
+          this.bindThread(session, null);
+        }
       }
 
       if (session.activeTurn) {
@@ -958,13 +1071,15 @@ export class VoiceOrchestrator {
     if (session.lastClientSpeechAt > 0 && now - session.lastClientSpeechAt < PROGRESS_BRIDGE_USER_QUIET_MS) {
       return false;
     }
-    if (!isFallback && now - task.startedAt < this.progressBridgeInitialDelayMs) {
+    const baseStart = task.executionStartedAt || task.startedAt;
+    if (!isFallback && now - baseStart < this.progressBridgeInitialDelayMs) {
       return false;
     }
     if (task.lastBridgeAt > 0 && now - task.lastBridgeAt < this.progressBridgeMinIntervalMs) {
       return false;
     }
-    if (!isFallback && activityLabel === task.lastBridgedLabel) {
+    const sanitizedLabel = sanitizeToolLabelForCloudBridge(activityLabel);
+    if (!isFallback && sanitizedLabel === task.lastBridgedLabel) {
       return false;
     }
 
@@ -975,9 +1090,9 @@ export class VoiceOrchestrator {
 
     task.bridgeCount += 1;
     task.lastBridgeAt = now;
-    task.lastBridgedLabel = activityLabel;
-    const elapsedSeconds = Math.max(1, Math.round((now - task.startedAt) / 1000));
-    session.geminiBridge.injectBackgroundProgressBridge(activityLabel, elapsedSeconds);
+    task.lastBridgedLabel = sanitizedLabel;
+    const elapsedSeconds = Math.max(1, Math.round((now - baseStart) / 1000));
+    session.geminiBridge.injectBackgroundProgressBridge(sanitizedLabel, elapsedSeconds);
     return true;
   }
 
@@ -1031,11 +1146,13 @@ export class VoiceOrchestrator {
     }
 
     const userQuiet = Date.now() - session.lastClientSpeechAt > ANNOUNCEMENT_QUIET_MS;
-    if (force || (!session.liveSpeaking && userQuiet)) {
+    const shouldForce = force && session.announcementDeferralCount >= MAX_ANNOUNCEMENT_DEFERRALS;
+    if (shouldForce || (!session.liveSpeaking && userQuiet)) {
       if (session.announcementFallbackTimer) {
         clearTimeout(session.announcementFallbackTimer);
         session.announcementFallbackTimer = null;
       }
+      session.announcementDeferralCount = 0;
       const batch = session.pendingLiveAnnouncements.splice(0);
       const combined = batch.join("\n\n---\n\n");
       session.geminiBridge.injectBackgroundAgentResult(combined);
@@ -1045,23 +1162,40 @@ export class VoiceOrchestrator {
     if (!session.announcementFallbackTimer) {
       session.announcementFallbackTimer = setTimeout(() => {
         session.announcementFallbackTimer = null;
+        session.announcementDeferralCount += 1;
         this.maybeFlushLiveAnnouncements(session, true);
       }, this.announcementFallbackMs);
     }
   }
 
   private cancelDelegations(session: VoiceSession): { cancelledCount: number; stoppedThread: boolean } {
-    const cancelledCount = session.delegations.cancelAll();
-    session.isThreadBusy = false;
+    const { cancelledCount, hadOwnedInFlight, queuedMessageIds } = session.delegations.cancelAll();
+    if (hadOwnedInFlight || !session.delegations.hasActive) {
+      session.isThreadBusy = false;
+    }
     this.emitDelegationStatus(session);
 
     let stoppedThread = false;
     if (session.threadId) {
-      stoppedThread = true;
       const tid = session.threadId;
-      void this.bb.sdk.threads.stop({ threadId: tid }).catch(() => {
-        // ignore if thread already idle
-      });
+      for (const queuedMessageId of queuedMessageIds) {
+        const qmApi = this.bb.sdk.threads.queuedMessages;
+        if (qmApi?.delete) {
+          void qmApi.delete({ threadId: tid, queuedMessageId }).catch((err) => {
+            this.bb.log.warn(
+              `Voice failed to delete queued message ${queuedMessageId} on ${tid}: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          });
+        }
+      }
+      if (hadOwnedInFlight) {
+        stoppedThread = true;
+        void this.bb.sdk.threads.stop({ threadId: tid }).catch((err) => {
+          this.bb.log.warn(
+            `Voice failed to stop thread ${tid}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        });
+      }
     }
     return { cancelledCount, stoppedThread };
   }
@@ -1135,6 +1269,32 @@ export class VoiceOrchestrator {
     }
   }
 
+  private async hydrateSelectionFromBoundThread(
+    session: VoiceSession,
+    threadId: string,
+  ): Promise<void> {
+    try {
+      const thread = await this.bb.sdk.threads.get({ threadId });
+      if (session.closed || !thread) return;
+      const current = session.selection ? { ...session.selection } : {};
+      if (!current.projectId && thread.projectId) {
+        current.projectId = thread.projectId;
+      }
+      if (!current.environment && thread.environmentId) {
+        current.environment = {
+          type: "reuse",
+          environmentId: thread.environmentId,
+        };
+      }
+      if (!current.providerId && thread.providerId) {
+        current.providerId = thread.providerId;
+      }
+      session.selection = current;
+    } catch {
+      // non-fatal when thread metadata is unavailable
+    }
+  }
+
   private async handleSessionStart(
     session: VoiceSession,
     msg: Extract<ClientWsMessage, { type: "session.start" }>,
@@ -1147,6 +1307,7 @@ export class VoiceOrchestrator {
     session.liveReconnectAttempts = 0;
     session.liveResumptionHandle = null;
     session.liveGoAwayPending = false;
+    session.pendingProviderUnbind = false;
 
     const boundThreadId =
       msg.scope.kind === "thread" || msg.scope.kind === "queued-message"
@@ -1156,6 +1317,10 @@ export class VoiceOrchestrator {
 
     const settings = await this.getSettings();
     session.selection = resolveInitialVoiceSelection(msg.scope, msg.selection ?? null, settings);
+    if (boundThreadId) {
+      await this.hydrateSelectionFromBoundThread(session, boundThreadId);
+    }
+    if (session.closed) return;
     await this.configureSessionEngine(session, settings);
   }
 
@@ -1170,22 +1335,38 @@ export class VoiceOrchestrator {
     const prevThinking = session.overrides.geminiLiveThinkingLevel;
 
     if (overrides.selection !== undefined) {
-      const prevProviderId = session.selection?.providerId;
-      const nextSelection = overrides.selection
-        ? { ...(session.selection ?? {}), ...overrides.selection }
+      if (session.threadId) {
+        await this.hydrateSelectionFromBoundThread(session, session.threadId);
+        if (session.closed) return;
+      }
+      const prevSelection = session.selection;
+      const prevProviderId = prevSelection?.providerId;
+      const incoming = overrides.selection;
+      const nextProviderId = incoming?.providerId;
+      const providerChanged = Boolean(
+        prevProviderId && nextProviderId && prevProviderId !== nextProviderId,
+      );
+
+      const nextSelection: VoiceSelection = incoming
+        ? providerChanged
+          ? {
+              ...(prevSelection?.projectId ? { projectId: prevSelection.projectId } : {}),
+              ...(prevSelection?.environment ? { environment: prevSelection.environment } : {}),
+              ...incoming,
+            }
+          : { ...(prevSelection ?? {}), ...incoming }
         : null;
-      const nextProviderId = nextSelection?.providerId;
-      // If user explicitly switched BB agent provider mid-session (e.g. Antigravity -> Codex/Claude),
-      // unbind the previous thread when idle so the next turn spawns on the newly chosen agent.
-      if (
-        prevProviderId &&
-        nextProviderId &&
-        prevProviderId !== nextProviderId &&
-        session.threadId &&
-        !session.delegations.hasActive &&
-        !session.activeTurn
-      ) {
-        this.bindThread(session, null);
+
+      // If user explicitly switched BB agent provider mid-session (e.g. Kimi -> Codex),
+      // preserve projectId + environment and unbind the previous thread (immediately when idle,
+      // or right after the active turn/delegation finishes so we never send mismatched models).
+      if (providerChanged && session.threadId) {
+        if (!session.delegations.hasActive && !session.activeTurn) {
+          session.pendingProviderUnbind = false;
+          this.bindThread(session, null);
+        } else {
+          session.pendingProviderUnbind = true;
+        }
       }
       session.selection = nextSelection;
     }
@@ -1333,6 +1514,9 @@ export class VoiceOrchestrator {
         session.liveGoAwayTimer = null;
       }
       session.liveGoAwayPending = false;
+      // Promote any fast-waiting delegations to background BEFORE tearing down the old socket
+      // so their results route through pendingLiveAnnouncements on the new socket instead of dropping.
+      session.delegations.promoteAllPendingFastToBackground();
       this.bb.log.info(
         `Gemini Live proactive rollover [${session.sessionId}] (resumable=${Boolean(session.liveResumptionHandle)})`,
       );
@@ -1390,6 +1574,8 @@ export class VoiceOrchestrator {
           if (session.closed || session.geminiBridge !== bridge) return;
           if (resumable && handle) {
             session.liveResumptionHandle = handle;
+          } else if (!resumable) {
+            session.liveResumptionHandle = null;
           }
         },
 
@@ -1415,6 +1601,7 @@ export class VoiceOrchestrator {
 
         onUserTranscript: (text) => {
           if (session.closed || session.geminiBridge !== bridge) return;
+          session.lastClientSpeechAt = Date.now();
           session.turnsCount += 1;
           this.sendJson(session, {
             type: "transcript.user",
@@ -1426,6 +1613,7 @@ export class VoiceOrchestrator {
 
         onAssistantDelta: (delta) => {
           if (session.closed || session.geminiBridge !== bridge) return;
+          session.liveSpeaking = true;
           session.liveAssistantText += delta;
           this.sendJson(session, {
             type: "transcript.assistant_delta",
@@ -1458,18 +1646,22 @@ export class VoiceOrchestrator {
           session.liveSpeaking = false;
           session.liveAssistantText = "";
 
+          const finishedGen = session.turnGeneration;
           if (fullText) {
             this.sendJson(session, {
               type: "transcript.assistant_done",
-              turnGeneration: session.turnGeneration,
+              turnGeneration: finishedGen,
               text: fullText,
             });
           }
           this.sendJson(session, {
             type: "audio.end",
-            turnGeneration: session.turnGeneration,
+            turnGeneration: finishedGen,
             totalChunks,
           });
+          // Advance turnGeneration after each completed assistant turn so subsequent live replies
+          // get fresh caption entries and fresh audio chunk sequencing.
+          session.turnGeneration += 1;
           if (totalChunks === 0) {
             this.setState(session, "listening");
           }
@@ -1689,6 +1881,7 @@ export class VoiceOrchestrator {
 
       const waitForResult = call.args.wait_for_result !== false;
       const task = session.delegations.enqueue(taskText);
+      const isTaskCancelled = (): boolean => task.status === "cancelled";
       this.emitDelegationStatus(session);
 
       const input: ThreadSendInput = [
@@ -1730,6 +1923,15 @@ export class VoiceOrchestrator {
       }, this.maxBackgroundLifetimeMs);
 
       try {
+        // If another concurrent ask_bb_agent call is already spawning the thread for this session,
+        // wait for that single spawn to finish instead of creating a duplicate thread!
+        if (!session.threadId && session.pendingThreadSpawn) {
+          await session.pendingThreadSpawn;
+          if (session.closed || isTaskCancelled()) {
+            return { ok: true, status: "cancelled", taskId: task.taskId };
+          }
+        }
+
         if (session.threadId) {
           let initialSeq = 0;
           try {
@@ -1742,6 +1944,9 @@ export class VoiceOrchestrator {
           } catch {
             initialSeq = 0;
           }
+          if (session.closed || isTaskCancelled()) {
+            return { ok: true, status: "cancelled", taskId: task.taskId };
+          }
           session.delegations.attachSubscription(
             this.bb,
             session.threadId,
@@ -1751,7 +1956,7 @@ export class VoiceOrchestrator {
             initialSeq,
           );
           session.isThreadBusy = true;
-          await this.bb.sdk.threads.send({
+          const sendRes = (await this.bb.sdk.threads.send({
             threadId: session.threadId,
             mode: "queue-if-active",
             input,
@@ -1759,7 +1964,16 @@ export class VoiceOrchestrator {
             ...(sel?.reasoningLevel ? { reasoningLevel: sel.reasoningLevel } : {}),
             ...(sel?.permissionMode ? { permissionMode: sel.permissionMode } : {}),
             ...(sel?.serviceTier ? { serviceTier: sel.serviceTier } : {}),
-          });
+          })) as { delivery?: string; queuedMessage?: { id?: string } } | undefined;
+
+          if (sendRes?.delivery === "queued") {
+            task.status = "queued";
+            task.queuedMessageId = sendRes.queuedMessage?.id;
+            task.latestToolLabel = "Queued behind active task";
+            this.emitDelegationStatus(session);
+          } else if (task.status === "in_flight") {
+            task.executionStartedAt = Date.now();
+          }
         } else {
           let projectId =
             sel?.projectId ??
@@ -1773,33 +1987,53 @@ export class VoiceOrchestrator {
             this.emitDelegationStatus(session);
             return { ok: false, error: "No BB project is selected to launch the agent." };
           }
+          if (session.closed || isTaskCancelled()) {
+            return { ok: true, status: "cancelled", taskId: task.taskId };
+          }
 
           const environment =
             (sel?.environment as CreateThreadEnvironmentArgs | undefined) ??
             ({ type: "project-default" } as CreateThreadEnvironmentArgs);
 
           session.isThreadBusy = true;
-          const created = await this.bb.sdk.threads.spawn({
-            projectId,
-            environment,
-            input,
-            ...(sel?.providerId ? { providerId: sel.providerId } : {}),
-            ...(sel?.model ? { model: sel.model } : {}),
-            ...(sel?.reasoningLevel ? { reasoningLevel: sel.reasoningLevel } : {}),
-            ...(sel?.permissionMode ? { permissionMode: sel.permissionMode } : {}),
-            ...(sel?.serviceTier ? { serviceTier: sel.serviceTier } : {}),
-          });
-
-          this.bindThread(session, created.id);
-          this.sendJson(session, {
-            type: "thread.bound",
-            threadId: created.id,
-            projectId: created.projectId,
-            ...(created.title ? { title: created.title } : {}),
-          });
+          const spawnPromise = (async () => {
+            const created = await this.bb.sdk.threads.spawn({
+              projectId,
+              environment,
+              input,
+              ...(sel?.providerId ? { providerId: sel.providerId } : {}),
+              ...(sel?.model ? { model: sel.model } : {}),
+              ...(sel?.reasoningLevel ? { reasoningLevel: sel.reasoningLevel } : {}),
+              ...(sel?.permissionMode ? { permissionMode: sel.permissionMode } : {}),
+              ...(sel?.serviceTier ? { serviceTier: sel.serviceTier } : {}),
+            });
+            if (!session.closed) {
+              this.bindThread(session, created.id);
+              this.sendJson(session, {
+                type: "thread.bound",
+                threadId: created.id,
+                projectId: created.projectId,
+                ...(created.title ? { title: created.title } : {}),
+              });
+            }
+            return created.id;
+          })();
+          session.pendingThreadSpawn = spawnPromise;
+          let createdId: string;
+          try {
+            createdId = await spawnPromise;
+          } finally {
+            if (session.pendingThreadSpawn === spawnPromise) {
+              session.pendingThreadSpawn = null;
+            }
+          }
+          if (session.closed || isTaskCancelled()) {
+            return { ok: true, status: "cancelled", taskId: task.taskId };
+          }
+          task.executionStartedAt = Date.now();
           session.delegations.attachSubscription(
             this.bb,
-            created.id,
+            createdId,
             (snap) => {
               this.handleDelegationToolLabelUpdated(session, snap);
             },
@@ -1824,11 +2058,25 @@ export class VoiceOrchestrator {
         if (!waitForResult || task.status === "queued") {
           task.promotedToBackground = true;
           task.resolveFast = null;
+          if (task.status === "in_flight") {
+            this.scheduleFallbackProgressBridge(session, task);
+          }
+          return buildBackgroundResponse();
+        }
+
+        // Measure fast window from task receipt (not after threads.send/spawn latency!)
+        const remainingFastMs = Math.max(
+          0,
+          this.fastDelegationWindowMs - (Date.now() - task.startedAt),
+        );
+        if (remainingFastMs === 0) {
+          task.promotedToBackground = true;
+          task.resolveFast = null;
+          this.emitDelegationStatus(session);
           this.scheduleFallbackProgressBridge(session, task);
           return buildBackgroundResponse();
         }
 
-        // Wait briefly (FAST_DELEGATION_WINDOW_MS ~0.9s) then auto-promote to background
         task.fastTimer = setTimeout(() => {
           task.fastTimer = null;
           if (!task.resolveFast) return;
@@ -1836,9 +2084,11 @@ export class VoiceOrchestrator {
           const resolve = task.resolveFast;
           task.resolveFast = null;
           this.emitDelegationStatus(session);
-          this.scheduleFallbackProgressBridge(session, task);
+          if (task.status === "in_flight") {
+            this.scheduleFallbackProgressBridge(session, task);
+          }
           resolve(buildBackgroundResponse());
-        }, this.fastDelegationWindowMs);
+        }, remainingFastMs);
 
         return await fastPromise;
       } catch (err) {
@@ -1913,6 +2163,7 @@ export class VoiceOrchestrator {
       this.interruptCurrentTurn(session, { silentStateTransition: true });
     }
 
+    session.turnGeneration += 1;
     const gen = session.turnGeneration;
     const settings = await this.getSettings();
     if (session.closed || gen !== session.turnGeneration) return;
@@ -1984,6 +2235,8 @@ export class VoiceOrchestrator {
     if (session.closed) return;
     if (allowInterrupt && session.activeTurn) {
       this.interruptCurrentTurn(session, { silentStateTransition: true });
+    } else {
+      session.turnGeneration += 1;
     }
     const gen = session.turnGeneration;
     const settings = await this.getSettings();
@@ -2566,6 +2819,10 @@ export class VoiceOrchestrator {
     if (session.activeTurn === turn) {
       session.activeTurn = null;
     }
+    if (session.pendingProviderUnbind && !session.delegations.hasActive) {
+      session.pendingProviderUnbind = false;
+      this.bindThread(session, null);
+    }
     if (turn.nextChunkSeq === 0) {
       this.setState(session, "listening");
     }
@@ -2582,6 +2839,10 @@ export class VoiceOrchestrator {
 
     const prevTurn = session.activeTurn;
     session.activeTurn = null;
+    if (session.pendingProviderUnbind && !session.delegations.hasActive) {
+      session.pendingProviderUnbind = false;
+      this.bindThread(session, null);
+    }
 
     if (prevTurn) {
       this.teardownTurnSubscriptions(prevTurn);

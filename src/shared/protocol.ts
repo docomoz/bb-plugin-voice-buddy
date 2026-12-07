@@ -59,6 +59,73 @@ export const GEMINI_LIVE_THINKING_LEVELS = [
 export const geminiLiveThinkingLevelSchema = z.enum(GEMINI_LIVE_THINKING_LEVELS);
 export type GeminiLiveThinkingLevel = z.infer<typeof geminiLiveThinkingLevelSchema>;
 
+export interface GeminiLiveModelCapabilities {
+  supportsThinkingLevel: boolean;
+  allowedThinkingLevels: readonly GeminiLiveThinkingLevel[];
+  effectiveThinkingLevel: GeminiLiveThinkingLevel | undefined;
+  toolBehavior: "NON_BLOCKING" | undefined;
+  supportsResponseScheduling: boolean;
+}
+
+export function getGeminiLiveModelCapabilities(
+  model: string,
+  requestedThinkingLevel?: GeminiLiveThinkingLevel,
+): GeminiLiveModelCapabilities {
+  const lower = model.trim().toLowerCase();
+
+  if (lower.includes("gemini-4")) {
+    const allowed: readonly GeminiLiveThinkingLevel[] = ["MINIMAL", "LOW", "MEDIUM", "HIGH"];
+    const effective: GeminiLiveThinkingLevel | undefined =
+      requestedThinkingLevel && allowed.includes(requestedThinkingLevel)
+        ? requestedThinkingLevel
+        : undefined;
+    const isThinkingActive = Boolean(effective && effective !== "MINIMAL");
+    return {
+      supportsThinkingLevel: true,
+      allowedThinkingLevels: allowed,
+      effectiveThinkingLevel: effective,
+      toolBehavior: "NON_BLOCKING",
+      // Google Gemini 4 Live forbids FunctionResponse.scheduling when thinking is active (> MINIMAL)
+      supportsResponseScheduling: !isThinkingActive,
+    };
+  }
+
+  if (lower.includes("extended-thinking")) {
+    const allowed: readonly GeminiLiveThinkingLevel[] = ["LOW", "MEDIUM", "HIGH"];
+    const effective: GeminiLiveThinkingLevel | undefined = requestedThinkingLevel
+      ? allowed.includes(requestedThinkingLevel)
+        ? requestedThinkingLevel
+        : "LOW"
+      : undefined;
+    return {
+      supportsThinkingLevel: true,
+      allowedThinkingLevels: allowed,
+      effectiveThinkingLevel: effective,
+      toolBehavior: "NON_BLOCKING",
+      supportsResponseScheduling: false,
+    };
+  }
+
+  if (lower.includes("gemini-3.8")) {
+    return {
+      supportsThinkingLevel: false,
+      allowedThinkingLevels: [],
+      effectiveThinkingLevel: undefined,
+      toolBehavior: "NON_BLOCKING",
+      supportsResponseScheduling: true,
+    };
+  }
+
+  // Legacy 2.5 Flash Native Audio & 3.1 Flash Live Preview: blocking tools, no thinkingLevel
+  return {
+    supportsThinkingLevel: false,
+    allowedThinkingLevels: [],
+    effectiveThinkingLevel: undefined,
+    toolBehavior: undefined,
+    supportsResponseScheduling: false,
+  };
+}
+
 export const VOICE_LANGUAGES = ["ru-RU", "en-US", "auto"] as const;
 export const VOICE_INPUT_MODES = ["hands-free", "push-to-talk"] as const;
 

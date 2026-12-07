@@ -15,6 +15,7 @@ import {
 import {
   decodeServerAudioFrame,
   encodeClientAudioFrame,
+  getGeminiLiveModelCapabilities,
   type ServerWsMessage,
 } from "../../src/shared/protocol.js";
 
@@ -716,7 +717,7 @@ describe("server/gemini-live hybrid engine & DelegationCoordinator", () => {
       voiceEngine: "gemini-live",
       geminiApiKey: "AIza-fake-key",
       geminiLiveModel: "gemini-4-live",
-      geminiLiveThinkingLevel: "MEDIUM",
+      geminiLiveThinkingLevel: "MINIMAL",
     });
 
     const orchestrator = new VoiceOrchestrator(bb, async () => settings, {
@@ -848,7 +849,9 @@ describe("server/gemini-live hybrid engine & DelegationCoordinator", () => {
 
     const bridgesAfter2 = upstream!.sent.filter(isProgressBridgeMsg);
     expect(bridgesAfter2).toHaveLength(2);
-    expect(bridgesAfter2[1]).toContain("Command: npm test");
+    // Privacy check (P1-9): raw shell command must be sanitized to generic activity before leaving BB
+    expect(bridgesAfter2[1]).toContain("Running a command");
+    expect(bridgesAfter2[1]).not.toContain("npm test");
 
     await clientSocket.close();
     orchestrator.dispose();
@@ -917,5 +920,244 @@ describe("server/gemini-live hybrid engine & DelegationCoordinator", () => {
     await clientSocket.close();
     orchestrator.dispose();
     await harness.lifecycle.dispose();
+  });
+
+  it("preserves bound thread projectId & environment when switching BB agent provider (P0-1) and serializes concurrent spawns (P1-1)", async () => {
+    let upstream: FakeUpstreamWebSocket | null = null;
+    let resolveSpawn: ((t: ReturnType<typeof makeThreadResponse>) => void) | null = null;
+
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "voice-buddy",
+      sdk: {
+        projects: {
+          list: async () => [{ id: "proj_A" }, { id: "proj_B" }],
+        },
+        threads: {
+          get: async ({ threadId }: { threadId: string }) =>
+            makeThreadResponse({
+              id: threadId,
+              projectId: "proj_B",
+              environmentId: "env_B_worktree",
+              providerId: "kimi",
+              status: "idle",
+            }),
+          send: async () => ({ ok: true, delivery: "sent", messageSequence: 2 }),
+          spawn: async (args: Record<string, unknown>) =>
+            await new Promise((resolve) => {
+              resolveSpawn = resolve;
+              setTimeout(
+                () =>
+                  resolve(
+                    makeThreadResponse({
+                      id: "th_codex_B",
+                      projectId: String(args.projectId),
+                      environmentId: "env_B_worktree",
+                      providerId: String(args.providerId ?? "codex"),
+                    }),
+                  ),
+                20,
+              );
+            }),
+          output: async () => ({ output: "" }),
+          events: { list: async () => [] },
+        },
+        subscribe: () => () => {},
+      },
+    });
+
+    const settings = normalizeSettings({
+      voiceEngine: "gemini-live",
+      geminiApiKey: "AIza-fake-key",
+    });
+
+    const orchestrator = new VoiceOrchestrator(bb, async () => settings, {
+      geminiWsFactory: (url) => {
+        upstream = new FakeUpstreamWebSocket(url);
+        return upstream;
+      },
+      fastDelegationWindowMs: 40,
+    });
+
+    bb.http.experimental_websocket("/ws", () => orchestrator.createWebSocketHandlers(), {
+      auth: "local",
+    });
+
+    const clientSocket = await harness.behavior.experimental_openWebSocket("/ws");
+    // Open voice inside an existing Kimi thread in proj_B (thread composer has no projectId/environment!)
+    await clientSocket.receive(
+      JSON.stringify({
+        type: "session.start",
+        scope: { kind: "thread", threadId: "th_kimi_B" },
+        selection: { providerId: "kimi", model: "kimi-k2" },
+      }),
+    );
+    await flush();
+    upstream!.triggerOpen();
+    upstream!.triggerServerJson({ setupComplete: {} });
+    await flush();
+
+    // Switch BB Agent from Kimi -> Codex -> unbinds th_kimi_B while preserving proj_B & env_B_worktree
+    await clientSocket.receive(
+      JSON.stringify({
+        type: "session.update",
+        overrides: {
+          selection: { providerId: "codex", model: "gpt-6.2-sol", reasoningLevel: "high" },
+        },
+      }),
+    );
+    await flush();
+
+    // Fire TWO distinct ask_bb_agent calls in the SAME frame -> must only call threads.spawn ONCE, in proj_B!
+    upstream!.triggerServerJson({
+      toolCall: {
+        functionCalls: [
+          { id: "call_p1", name: "ask_bb_agent", args: { task: "Check git diff in project B" } },
+          { id: "call_p2", name: "ask_bb_agent", args: { task: "Run linter in project B" } },
+        ],
+      },
+    });
+    await new Promise((r) => setTimeout(r, 90));
+
+    const spawnCalls = harness.inspection.sdk.callsTo("threads.spawn");
+    expect(spawnCalls).toHaveLength(1);
+    const spawnArg = spawnCalls[0]![0] as {
+      projectId: string;
+      environment: { type: string; environmentId?: string };
+      providerId?: string;
+    };
+    expect(spawnArg.projectId).toBe("proj_B");
+    expect(spawnArg.environment).toEqual({ type: "reuse", environmentId: "env_B_worktree" });
+    expect(spawnArg.providerId).toBe("codex");
+    // Second parallel tool call waited for spawn and used threads.send on th_codex_B!
+    expect(harness.inspection.sdk.callsTo("threads.send")).toHaveLength(1);
+    expect(resolveSpawn).not.toBeNull();
+
+    await clientSocket.close();
+    orchestrator.dispose();
+    await harness.lifecycle.dispose();
+  });
+
+  it("tracks queued delegation ownership so foreign thread.idle promotes instead of completing, and cancel with 0 owned tasks never calls threads.stop (P0-2)", async () => {
+    let upstream: FakeUpstreamWebSocket | null = null;
+
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "voice-buddy",
+      sdk: {
+        threads: {
+          get: async () => makeThreadResponse({ id: "th_busy_1", status: "running" }),
+          send: async () => ({
+            ok: true,
+            delivery: "queued",
+            queuedMessage: { id: "qm_42" },
+          }),
+          stop: async () => ({ ok: true }),
+          output: async () => ({ output: "" }),
+          events: { list: async () => [] },
+        },
+        subscribe: () => () => {},
+      },
+    });
+
+    const settings = normalizeSettings({
+      voiceEngine: "gemini-live",
+      geminiApiKey: "AIza-fake-key",
+    });
+
+    const orchestrator = new VoiceOrchestrator(bb, async () => settings, {
+      geminiWsFactory: (url) => {
+        upstream = new FakeUpstreamWebSocket(url);
+        return upstream;
+      },
+      fastDelegationWindowMs: 40,
+    });
+
+    bb.http.experimental_websocket("/ws", () => orchestrator.createWebSocketHandlers(), {
+      auth: "local",
+    });
+    bb.events.on("thread.idle", ({ thread, lastAssistantText }) => {
+      orchestrator.onThreadIdle(thread.id, lastAssistantText);
+    });
+
+    const clientSocket = await harness.behavior.experimental_openWebSocket("/ws");
+    await clientSocket.receive(
+      JSON.stringify({
+        type: "session.start",
+        scope: { kind: "thread", threadId: "th_busy_1" },
+      }),
+    );
+    await flush();
+    upstream!.triggerOpen();
+    upstream!.triggerServerJson({ setupComplete: {} });
+    await flush();
+
+    // Cancel when session owns ZERO tasks -> MUST NOT stop the busy thread!
+    await clientSocket.receive(JSON.stringify({ type: "delegation.cancel" }));
+    await flush();
+    expect(harness.inspection.sdk.callsTo("threads.stop")).toHaveLength(0);
+
+    // Enqueue a task on the busy thread -> BB returns delivery: "queued"
+    upstream!.triggerServerJson({
+      toolCall: {
+        functionCalls: [
+          { id: "call_q_1", name: "ask_bb_agent", args: { task: "Summarize release notes" } },
+        ],
+      },
+    });
+    await flush();
+
+    // First thread.idle is the FOREIGN turn completing -> must NOT complete our queued task!
+    await harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({ id: "th_busy_1" }),
+      lastAssistantText: "FOREIGN TURN RESULT THAT MUST NOT LEAK",
+    });
+    await flush();
+    expect(
+      upstream!.sent.some((s) => s.includes("FOREIGN TURN RESULT THAT MUST NOT LEAK")),
+    ).toBe(false);
+
+    // Second thread.idle is OUR promoted task completing -> announces our result!
+    await harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({ id: "th_busy_1" }),
+      lastAssistantText: "Release notes summary ready.",
+    });
+    await flush();
+    expect(
+      upstream!.sent.some(
+        (s) =>
+          s.includes("clientContent") && s.includes("Release notes summary ready."),
+      ),
+    ).toBe(true);
+
+    await clientSocket.close();
+    orchestrator.dispose();
+    await harness.lifecycle.dispose();
+  });
+
+  it("computes accurate Gemini Live model capability matrix for thinkingLevel, NON_BLOCKING, and scheduling (P1-2)", () => {
+    const g4Min = getGeminiLiveModelCapabilities("gemini-4-live", "MINIMAL");
+    expect(g4Min.effectiveThinkingLevel).toBe("MINIMAL");
+    expect(g4Min.toolBehavior).toBe("NON_BLOCKING");
+    expect(g4Min.supportsResponseScheduling).toBe(true);
+
+    const g4Med = getGeminiLiveModelCapabilities("gemini-4-live", "MEDIUM");
+    expect(g4Med.effectiveThinkingLevel).toBe("MEDIUM");
+    expect(g4Med.toolBehavior).toBe("NON_BLOCKING");
+    expect(g4Med.supportsResponseScheduling).toBe(false);
+
+    const g38Ext = getGeminiLiveModelCapabilities("gemini-3.8-live-extended-thinking", "MINIMAL");
+    expect(g38Ext.effectiveThinkingLevel).toBe("LOW");
+    expect(g38Ext.toolBehavior).toBe("NON_BLOCKING");
+    expect(g38Ext.supportsResponseScheduling).toBe(false);
+
+    const g38 = getGeminiLiveModelCapabilities("gemini-3.8-live", "MEDIUM");
+    expect(g38.supportsThinkingLevel).toBe(false);
+    expect(g38.effectiveThinkingLevel).toBeUndefined();
+    expect(g38.toolBehavior).toBe("NON_BLOCKING");
+    expect(g38.supportsResponseScheduling).toBe(true);
+
+    const g31 = getGeminiLiveModelCapabilities("gemini-3.1-flash-live-preview", "HIGH");
+    expect(g31.supportsThinkingLevel).toBe(false);
+    expect(g31.toolBehavior).toBeUndefined();
+    expect(g31.supportsResponseScheduling).toBe(false);
   });
 });

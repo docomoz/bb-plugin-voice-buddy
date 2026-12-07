@@ -14,6 +14,7 @@ import {
   GEMINI_LIVE_MODELS,
   STT_PROVIDER_IDS,
   TTS_PROVIDER_IDS,
+  getGeminiLiveModelCapabilities,
   type CloudTtsProviderId,
   type GeminiLiveThinkingLevel,
   type SttProviderId,
@@ -958,46 +959,64 @@ export function SettingsSection() {
                 </div>
               </div>
 
-              <div className="space-y-1.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs font-medium text-foreground">
-                    Live Thinking Depth (Gemini 4 / 3.8 Live)
-                  </span>
-                  <span className="text-[11px] text-muted-foreground">
-                    Medium balances speed &amp; reasoning; High gives deepest answers
-                  </span>
-                </div>
-                <div
-                  role="group"
-                  aria-label="Gemini Live thinking level"
-                  className="grid grid-cols-4 gap-1.5 rounded-lg border border-border bg-muted/40 p-1"
-                >
-                  {THINKING_LEVEL_OPTIONS.map((opt) => {
-                    const active = status.voices.geminiLiveThinkingLevel === opt.id;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        disabled={savingPrefs}
-                        aria-pressed={active}
-                        onClick={() =>
-                          void applyPreferences(
-                            { geminiLiveThinkingLevel: opt.id },
-                            `Thinking depth: ${opt.label}`,
-                          )
-                        }
-                        className={`rounded-md py-1.5 text-xs font-medium transition-colors ${
-                          active
-                            ? "bg-primary text-primary-foreground shadow-xs"
-                            : "text-muted-foreground hover:text-foreground"
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
+              {(() => {
+                const liveCaps = getGeminiLiveModelCapabilities(
+                  status.voices.geminiLiveModel,
+                  status.voices.geminiLiveThinkingLevel,
+                );
+                if (!liveCaps.supportsThinkingLevel) return null;
+                const effectiveLvl =
+                  liveCaps.effectiveThinkingLevel ?? status.voices.geminiLiveThinkingLevel;
+                const opts = THINKING_LEVEL_OPTIONS.filter((o) =>
+                  liveCaps.allowedThinkingLevels.includes(o.id),
+                );
+                return (
+                  <div className="space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-foreground">
+                        Live Thinking Depth ({status.voices.geminiLiveModel})
+                      </span>
+                      <span className="text-[11px] text-muted-foreground">
+                        {liveCaps.allowedThinkingLevels.includes("MINIMAL")
+                          ? "Fast + Tools recommended for reliable BB agent delegation"
+                          : "Extended thinking depth"}
+                      </span>
+                    </div>
+                    <div
+                      role="group"
+                      aria-label="Gemini Live thinking level"
+                      className={`grid gap-1.5 rounded-lg border border-border bg-muted/40 p-1 ${
+                        opts.length === 3 ? "grid-cols-3" : "grid-cols-4"
+                      }`}
+                    >
+                      {opts.map((opt) => {
+                        const active = effectiveLvl === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            disabled={savingPrefs}
+                            aria-pressed={active}
+                            onClick={() =>
+                              void applyPreferences(
+                                { geminiLiveThinkingLevel: opt.id },
+                                `Thinking depth: ${opt.label}`,
+                              )
+                            }
+                            className={`rounded-md py-1.5 text-xs font-medium transition-colors ${
+                              active
+                                ? "bg-primary text-primary-foreground shadow-xs"
+                                : "text-muted-foreground hover:text-foreground"
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })()}
             </>
           )}
 

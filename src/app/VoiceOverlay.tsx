@@ -25,10 +25,10 @@ import { Button } from "@/components/ui/button";
 import { usePortalScopeProps } from "@/lib/portal-scope";
 import {
   GEMINI_LIVE_MODELS,
-  GEMINI_LIVE_THINKING_LEVELS,
   GEMINI_LIVE_VOICES,
   STT_PROVIDER_IDS,
   TTS_PROVIDER_IDS,
+  getGeminiLiveModelCapabilities,
   type CloudTtsProviderId,
   type GeminiLiveThinkingLevel,
   type ServerWsMessage,
@@ -117,8 +117,7 @@ const THINKING_LEVEL_META: Record<
 };
 
 function liveModelSupportsThinking(model: string): boolean {
-  const lower = model.trim().toLowerCase();
-  return lower.includes("gemini-4") || lower.includes("extended-thinking");
+  return getGeminiLiveModelCapabilities(model).supportsThinkingLevel;
 }
 
 function shortLiveModelLabel(model: string): string {
@@ -270,14 +269,20 @@ export function VoiceOverlay() {
   }
 
   if (!resolvedSelection && composers.length > 0) {
+    // Only inherit composer selection on an exact scope match so we never steal
+    // projectId/environment from an unrelated thread's composer.
     const matchingComposer =
       resolvedScope.kind === "thread" || resolvedScope.kind === "queued-message"
         ? composers.find(
             (c) =>
               (c.scope.kind === "thread" || c.scope.kind === "queued-message") &&
               c.scope.threadId === resolvedScope.threadId,
-          ) ?? composers[0]
-        : composers.find((c) => c.scope.kind === "new-thread") ?? composers[0];
+          )
+        : composers.find(
+            (c) =>
+              c.scope.kind === "new-thread" &&
+              (!resolvedScope.projectId || c.scope.projectId === resolvedScope.projectId),
+          );
     resolvedSelection = extractSelectionFromComposer(matchingComposer);
   }
 
@@ -369,6 +374,9 @@ function VoiceOverlaySession({
   mutedRef.current = muted;
   const livePttHeldRef = useRef<boolean>(false);
   const liveBatchRef = useRef<Int16Array[]>([]);
+  const configLoadedRef = useRef<boolean>(false);
+  const sessionReadyReceivedRef = useRef<boolean>(false);
+  const activeSessionIdRef = useRef<string | null>(null);
 
   // Fetch authoritative server config & sync VAD + barge-in settings immediately
   useEffect(() => {
@@ -378,38 +386,8 @@ function VoiceOverlaySession({
       .then((res) => {
         if (cancelled) return;
         setReadyProviders(res.providersReady);
-        setEffectiveEngine(res.effectiveEngine);
-        setEffectiveStt(res.effectiveStt);
-        setEffectiveTts(res.effectiveTts);
-        setEffectiveLiveModel(res.voices.geminiLiveModel);
-        setEffectiveLiveThinking(res.voices.geminiLiveThinkingLevel);
-        if (
-          initialScope.kind === "new-thread" &&
-          (res.defaultAgent.providerId || res.defaultAgent.model || res.defaultAgent.reasoningLevel)
-        ) {
-          setActiveSelection((prev) => {
-            const providerChanged = Boolean(
-              res.defaultAgent.providerId &&
-                prev?.providerId &&
-                prev.providerId !== res.defaultAgent.providerId,
-            );
-            return {
-              ...(prev ?? {}),
-              ...(res.defaultAgent.providerId ? { providerId: res.defaultAgent.providerId } : {}),
-              ...(res.defaultAgent.model
-                ? { model: res.defaultAgent.model }
-                : providerChanged
-                  ? { model: undefined }
-                  : {}),
-              ...(res.defaultAgent.reasoningLevel
-                ? { reasoningLevel: res.defaultAgent.reasoningLevel }
-                : providerChanged
-                  ? { reasoningLevel: undefined }
-                  : {}),
-            };
-          });
-        }
         setInputMode(res.inputMode);
+        inputModeRef.current = res.inputMode;
         setBargeInEnabled(res.bargeInEnabled);
         bargeInRef.current = res.bargeInEnabled;
         vadRef.current?.updateConfig({
@@ -424,8 +402,47 @@ function VoiceOverlaySession({
           sensitivity: res.vadSensitivity,
           bargeInEnabled: res.bargeInEnabled,
         });
+        configLoadedRef.current = true;
+
+        // Only populate initial engine/model/selection BEFORE session.ready arrives;
+        // once the server confirms live session state (e.g. Cascade fallback), never overwrite it!
+        if (!sessionReadyReceivedRef.current) {
+          setEffectiveEngine(res.effectiveEngine);
+          setEffectiveStt(res.effectiveStt);
+          setEffectiveTts(res.effectiveTts);
+          setEffectiveLiveModel(res.voices.geminiLiveModel);
+          setEffectiveLiveThinking(res.voices.geminiLiveThinkingLevel);
+          if (
+            initialScope.kind === "new-thread" &&
+            (res.defaultAgent.providerId || res.defaultAgent.model || res.defaultAgent.reasoningLevel)
+          ) {
+            setActiveSelection((prev) => {
+              const providerChanged = Boolean(
+                res.defaultAgent.providerId &&
+                  prev?.providerId &&
+                  prev.providerId !== res.defaultAgent.providerId,
+              );
+              return {
+                ...(prev ?? {}),
+                ...(res.defaultAgent.providerId ? { providerId: res.defaultAgent.providerId } : {}),
+                ...(res.defaultAgent.model
+                  ? { model: res.defaultAgent.model }
+                  : providerChanged
+                    ? { model: undefined }
+                    : {}),
+                ...(res.defaultAgent.reasoningLevel
+                  ? { reasoningLevel: res.defaultAgent.reasoningLevel }
+                  : providerChanged
+                    ? { reasoningLevel: undefined }
+                    : {}),
+              };
+            });
+          }
+        }
       })
-      .catch(() => {});
+      .catch(() => {
+        configLoadedRef.current = true;
+      });
     return () => {
       cancelled = true;
     };
@@ -567,6 +584,11 @@ function VoiceOverlaySession({
     const handleServerMessage = (msg: ServerWsMessage) => {
       switch (msg.type) {
         case "session.ready": {
+          sessionReadyReceivedRef.current = true;
+          if (activeSessionIdRef.current !== msg.sessionId) {
+            activeSessionIdRef.current = msg.sessionId;
+            player.stopImmediately(msg.turnGeneration);
+          }
           turnGenRef.current = msg.turnGeneration;
           setEffectiveEngine(msg.effectiveEngine);
           setEffectiveStt(msg.effectiveStt);
@@ -769,6 +791,10 @@ function VoiceOverlaySession({
         onFrame: (pcm16, rms) => {
           micRmsRef.current = rms;
 
+          // Gate mic transmission until both saved inputMode (PTT vs hands-free) and
+          // server session.ready have settled so PTT never leaks audio before first press.
+          if (!configLoadedRef.current || !sessionReadyReceivedRef.current) return;
+
           if (engineRef.current === "gemini-live") {
             if (mutedRef.current) return;
             if (inputModeRef.current === "push-to-talk") {
@@ -926,7 +952,14 @@ function VoiceOverlaySession({
         setMuted((prev) => !prev);
         return;
       }
-      if (e.code === "Space" && inputMode === "push-to-talk" && !e.repeat) {
+      if (
+        e.code === "Space" &&
+        inputMode === "push-to-talk" &&
+        !e.repeat &&
+        !controlsOpenRef.current &&
+        !(target instanceof HTMLButtonElement) &&
+        !(target instanceof HTMLAnchorElement)
+      ) {
         e.preventDefault();
         startPttHold();
       }
@@ -934,18 +967,28 @@ function VoiceOverlaySession({
 
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.code === "Space" && inputMode === "push-to-talk") {
-        e.preventDefault();
+        if (livePttHeldRef.current || isCapturingSpeech) {
+          e.preventDefault();
+        }
+        stopPttHold();
+      }
+    };
+
+    const onWindowBlur = () => {
+      if (inputMode === "push-to-talk") {
         stopPttHold();
       }
     };
 
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onWindowBlur);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onWindowBlur);
     };
-  }, [handleClose, inputMode, minimized, startPttHold, stopPttHold]);
+  }, [handleClose, inputMode, isCapturingSpeech, minimized, startPttHold, stopPttHold]);
 
   const fallbackProvider = useMemo(
     () =>
@@ -1037,17 +1080,23 @@ function VoiceOverlaySession({
       const nextProv = providersState.providers.find((p) => p.id === nextProviderId);
       const label = patch.selection?.model || nextProv?.displayName || nextProviderId || "BB Agent";
       if (prevProviderId && nextProviderId && prevProviderId !== nextProviderId && boundThreadId) {
-        toast.info(`BB Agent: ${label} (next task starts a fresh thread)`);
+        toast.info(`BB Agent: ${label} (next task starts a fresh thread in this project)`);
       } else {
         toast.info(`BB Agent: ${label}`);
       }
-      void rpc
-        .call("updatePreferences", {
-          defaultAgentProviderId: patch.selection?.providerId ?? "",
-          defaultAgentModel: patch.selection?.model ?? "",
-          defaultAgentReasoningLevel: patch.selection?.reasoningLevel ?? "",
-        })
-        .catch(() => {});
+      // Only auto-persist as global Default BB Agent when starting a new voice thread;
+      // switching inside an already-open thread keeps global defaults intact.
+      if (!boundThreadId) {
+        void rpc
+          .call("updatePreferences", {
+            defaultAgentProviderId: patch.selection?.providerId ?? "",
+            defaultAgentModel: patch.selection?.model ?? "",
+            defaultAgentReasoningLevel: patch.selection?.reasoningLevel ?? "",
+          })
+          .catch(() => {
+            toast.error("Applied for this session, but failed to save default BB agent.");
+          });
+      }
     }
     wsRef.current?.sendJson({
       type: "session.update",
@@ -1157,7 +1206,7 @@ function VoiceOverlaySession({
               <div
                 role="region"
                 aria-label="Voice and agent settings"
-                className="absolute right-0 top-10 z-50 w-[336px] max-w-[calc(100vw-24px)] rounded-2xl border border-white/20 bg-card/95 p-3.5 text-foreground shadow-[0_22px_56px_-14px_rgba(0,0,0,0.36)] ring-1 ring-border/60 backdrop-blur-2xl"
+                className="absolute right-0 top-10 z-50 max-h-[calc(100vh-72px)] w-[336px] max-w-[calc(100vw-24px)] overflow-y-auto rounded-2xl border border-white/20 bg-card/95 p-3.5 text-foreground shadow-[0_22px_56px_-14px_rgba(0,0,0,0.36)] ring-1 ring-border/60 backdrop-blur-2xl"
               >
                 <div className="space-y-3.5">
                   {/* 1. Voice Mode */}
@@ -1249,39 +1298,51 @@ function VoiceOverlaySession({
                         </label>
                       </div>
 
-                      {liveModelSupportsThinking(effectiveLiveModel) && (
-                        <div className="space-y-1.5">
-                          <div className="flex items-center justify-between text-[11px]">
-                            <span className="font-medium text-muted-foreground">Thinking</span>
-                            <span className="text-muted-foreground/80">
-                              {THINKING_LEVEL_META[effectiveLiveThinking].hint}
-                            </span>
+                      {(() => {
+                        const liveCaps = getGeminiLiveModelCapabilities(
+                          effectiveLiveModel,
+                          effectiveLiveThinking,
+                        );
+                        if (!liveCaps.supportsThinkingLevel) return null;
+                        const activeLvl = liveCaps.effectiveThinkingLevel ?? effectiveLiveThinking;
+                        return (
+                          <div className="space-y-1.5">
+                            <div className="flex items-center justify-between text-[11px]">
+                              <span className="font-medium text-muted-foreground">Thinking</span>
+                              <span className="text-muted-foreground/80">
+                                {THINKING_LEVEL_META[activeLvl].hint}
+                              </span>
+                            </div>
+                            <div
+                              role="group"
+                              aria-label="Gemini Live thinking level"
+                              className={`grid gap-1 rounded-xl border border-border/80 bg-background/70 p-1 ${
+                                liveCaps.allowedThinkingLevels.length === 3
+                                  ? "grid-cols-3"
+                                  : "grid-cols-4"
+                              }`}
+                            >
+                              {liveCaps.allowedThinkingLevels.map((lvl) => (
+                                <button
+                                  key={lvl}
+                                  type="button"
+                                  aria-pressed={activeLvl === lvl}
+                                  onClick={() =>
+                                    handleSessionOverride({ geminiLiveThinkingLevel: lvl })
+                                  }
+                                  className={`rounded-lg py-1 text-xs font-medium transition-colors ${
+                                    activeLvl === lvl
+                                      ? "bg-primary text-primary-foreground shadow-xs"
+                                      : "text-muted-foreground hover:text-foreground"
+                                  }`}
+                                >
+                                  {THINKING_LEVEL_META[lvl].label}
+                                </button>
+                              ))}
+                            </div>
                           </div>
-                          <div
-                            role="group"
-                            aria-label="Gemini Live thinking level"
-                            className="grid grid-cols-4 gap-1 rounded-xl border border-border/80 bg-background/70 p-1"
-                          >
-                            {GEMINI_LIVE_THINKING_LEVELS.map((lvl) => (
-                              <button
-                                key={lvl}
-                                type="button"
-                                aria-pressed={effectiveLiveThinking === lvl}
-                                onClick={() =>
-                                  handleSessionOverride({ geminiLiveThinkingLevel: lvl })
-                                }
-                                className={`rounded-lg py-1 text-xs font-medium transition-colors ${
-                                  effectiveLiveThinking === lvl
-                                    ? "bg-primary text-primary-foreground shadow-xs"
-                                    : "text-muted-foreground hover:text-foreground"
-                                }`}
-                              >
-                                {THINKING_LEVEL_META[lvl].label}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                      )}
+                        );
+                      })()}
                     </div>
                   ) : (
                     <div className="space-y-2.5 border-t border-border/60 pt-3">

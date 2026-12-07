@@ -60,7 +60,12 @@ function coercePreferenceValue(key: string, rawValue: string): unknown {
     key === "defaultAgentModel" ||
     key === "defaultAgentReasoningLevel"
   ) {
-    return rawValue.trim();
+    const trimmed = rawValue.trim();
+    const lower = trimmed.toLowerCase();
+    if (lower === "auto" || lower === "none" || lower === "default" || lower === "clear") {
+      return "";
+    }
+    return trimmed;
   }
   return rawValue;
 }
@@ -238,6 +243,30 @@ export function createVoiceBuddyCli({
           return {
             exitCode: 0,
             stdout: `Updated ${key} = ${JSON.stringify(coerced)} (effectiveEngine=${nextConfig.effectiveEngine}, effectiveStt=${nextConfig.effectiveStt}, effectiveTts=${nextConfig.effectiveTts})`,
+          };
+        },
+      }),
+
+      "config clear-agent": cliCommand({
+        summary: "Reset Default BB Agent (provider, model, reasoning) back to Auto",
+        options: {
+          json: {
+            type: "boolean",
+            description: "Output machine-readable JSON",
+          },
+        },
+        async run(input) {
+          const nextConfig = await updatePreferences({
+            defaultAgentProviderId: "",
+            defaultAgentModel: "",
+            defaultAgentReasoningLevel: "",
+          });
+          if (input.options.json) {
+            return { exitCode: 0, stdout: JSON.stringify(nextConfig, null, 2) };
+          }
+          return {
+            exitCode: 0,
+            stdout: "Cleared Default BB Agent back to auto (inherit from BB).",
           };
         },
       }),

@@ -20,7 +20,7 @@ Works seamlessly on mobile browsers with responsive touch controls in both fulls
 
 - **WebGL 3D Iridescent Audio Orb:** Custom GPU shader with dynamic floating hues, dual-layer refracted silk caustics, acoustic pulse ripples, and seamless phase handoff between fullscreen and floating mini player.
 - **Instant Zero-Config Mode:** Starts working immediately after install with BB's built-in transcription and browser speech synthesis (auto-detecting English and Russian).
-- **Gemini Live Hybrid Mode (~0.4s):** Native speech-to-speech via Google Gemini Live with sliding context window compression, session resumption rollover on long conversations, and client-side silence gating. Tasks taking longer than 3.5 seconds automatically promote to a non-blocking background status pill so you can keep talking without cancelling the BB task.
+- **Gemini Live Hybrid Mode (~0.4s):** Native speech-to-speech via Google Gemini 4 Live with sliding context window compression, session resumption rollover on long conversations, and client-side silence gating. Tasks taking longer than ~0.9s automatically promote to a non-blocking background status pill with natural conversational progress bridges so you never hear dead silence.
 - **Studio Cascade Mode:** Talk directly to your thread's exact model (Claude, Codex, Gemini, etc.) using OpenAI, ElevenLabs, Yandex SpeechKit v3, Google Cloud Chirp 3 HD, or any custom STT/TTS mix.
 - **Guided Setup & Voice Studio:** Pick a preset card in Settings, paste an optional API key with direct provider instructions, select a voice, and run a one-click live test.
 - **Server-Side Secret Storage:** API keys stay in `0600` secret files on the BB server (`<dataDir>/plugins/voice-buddy/secrets/`) and are never returned to the browser.
@@ -32,10 +32,10 @@ Works seamlessly on mobile browsers with responsive touch controls in both fulls
 Install directly from Git in BB:
 
 ```bash
-bb plugin install git:https://github.com/docomoz/bb-plugin-voice-buddy.git@^0.1.0 --yes
+bb plugin install git:https://github.com/docomoz/bb-plugin-voice-buddy.git@semver:>=0.1.0 --yes
 ```
 
-Open any thread or new-thread composer and click the **Voice Buddy** orb icon, or press `Cmd/Ctrl+Shift+V`.
+Click the **Voice** button in the BB sidebar footer, press `Cmd/Ctrl+Shift+V` from anywhere, or click the **Voice Buddy** orb icon inside any open thread composer.
 
 ## Keyboard Shortcuts (Inside Fullscreen Overlay)
 

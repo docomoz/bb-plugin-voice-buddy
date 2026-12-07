@@ -1,21 +1,17 @@
-import type { GeminiLiveThinkingLevel } from "../shared/protocol.js";
+import {
+  getGeminiLiveModelCapabilities,
+  type GeminiLiveThinkingLevel,
+} from "../shared/protocol.js";
 
 export const GEMINI_LIVE_WS_URL =
   "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 
 export function modelSupportsThinkingLevel(model: string): boolean {
-  const lower = model.trim().toLowerCase();
-  return lower.includes("gemini-4") || lower.includes("extended-thinking");
+  return getGeminiLiveModelCapabilities(model).supportsThinkingLevel;
 }
 
 export function modelRequiresNonBlockingTools(model: string): boolean {
-  const lower = model.trim().toLowerCase();
-  return (
-    lower.includes("gemini-4") ||
-    lower.includes("gemini-3.8") ||
-    lower.includes("gemini-3.1") ||
-    lower.includes("extended-thinking")
-  );
+  return getGeminiLiveModelCapabilities(model).toolBehavior === "NON_BLOCKING";
 }
 
 export const DEFAULT_GEMINI_SETUP_TIMEOUT_MS = 12_000;
@@ -115,9 +111,7 @@ export function buildGeminiLiveSetupMessage(opts: {
   compressionTriggerTokens?: number;
   compressionTargetTokens?: number;
 }) {
-  const useThinking =
-    Boolean(opts.thinkingLevel) && modelSupportsThinkingLevel(opts.model);
-  const useNonBlockingTools = modelRequiresNonBlockingTools(opts.model);
+  const caps = getGeminiLiveModelCapabilities(opts.model, opts.thinkingLevel);
 
   const generationConfig: Record<string, unknown> = {
     responseModalities: ["AUDIO"],
@@ -130,9 +124,9 @@ export function buildGeminiLiveSetupMessage(opts: {
     },
   };
 
-  if (useThinking && opts.thinkingLevel) {
+  if (caps.effectiveThinkingLevel) {
     generationConfig.thinkingConfig = {
-      thinkingLevel: opts.thinkingLevel,
+      thinkingLevel: caps.effectiveThinkingLevel,
     };
   }
 
@@ -169,7 +163,7 @@ export function buildGeminiLiveSetupMessage(opts: {
   }
 
   if (opts.includeTools !== false) {
-    const behaviorField = useNonBlockingTools ? { behavior: "NON_BLOCKING" } : {};
+    const behaviorField = caps.toolBehavior ? { behavior: caps.toolBehavior } : {};
     setup.tools = [
       {
         functionDeclarations: [
@@ -598,9 +592,9 @@ export class GeminiLiveBridge {
       return;
     }
 
-    const usesNonBlocking = modelRequiresNonBlockingTools(this.opts.model);
+    const caps = getGeminiLiveModelCapabilities(this.opts.model, this.opts.thinkingLevel);
     const scheduling =
-      usesNonBlocking
+      caps.supportsResponseScheduling
         ? output.status === "already_running"
           ? "SILENT"
           : "WHEN_IDLE"
@@ -640,8 +634,8 @@ export async function probeGeminiLiveHandshake(opts: {
 
   const startedAt = Date.now();
   const timeoutMs = opts.timeoutMs ?? DEFAULT_GEMINI_SETUP_TIMEOUT_MS;
-  const effectiveThinking =
-    opts.thinkingLevel && modelSupportsThinkingLevel(opts.model) ? opts.thinkingLevel : undefined;
+  const caps = getGeminiLiveModelCapabilities(opts.model, opts.thinkingLevel);
+  const effectiveThinking = caps.effectiveThinkingLevel;
 
   return await new Promise((resolve, reject) => {
     let settled = false;
