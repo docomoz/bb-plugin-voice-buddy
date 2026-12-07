@@ -629,7 +629,7 @@ describe("server/gemini-live hybrid engine & DelegationCoordinator", () => {
     expect(legacyTools[0]!.functionDeclarations[0]!.behavior).toBeUndefined();
   });
 
-  it("streams 16kHz PCM16 using canonical realtimeInput.audio (required by Gemini 4 Live)", () => {
+  it("streams 16kHz PCM16 using canonical realtimeInput.audio (required by Gemini 4 Live)", async () => {
     let ws: FakeUpstreamWebSocket | null = null;
     const bridge = new GeminiLiveBridge(
       {
@@ -658,6 +658,7 @@ describe("server/gemini-live hybrid engine & DelegationCoordinator", () => {
     bridge.connect();
     ws!.triggerOpen();
     ws!.triggerServerJson({ setupComplete: {} });
+    await flush();
     bridge.sendAudioPcm16(new Uint8Array([1, 2, 3, 4]));
     const frame = JSON.parse(ws!.sent[1]!) as {
       realtimeInput?: { audio?: { mimeType?: string; data?: string }; mediaChunks?: unknown };
