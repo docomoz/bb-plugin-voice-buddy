@@ -337,16 +337,14 @@ export class GeminiLiveBridge {
     if (!this.isReady || pcm16Bytes.byteLength === 0) return;
     this.sendRawJson({
       realtimeInput: {
-        mediaChunks: [
-          {
-            mimeType: "audio/pcm;rate=16000",
-            data: Buffer.from(
-              pcm16Bytes.buffer,
-              pcm16Bytes.byteOffset,
-              pcm16Bytes.byteLength,
-            ).toString("base64"),
-          },
-        ],
+        audio: {
+          mimeType: "audio/pcm;rate=16000",
+          data: Buffer.from(
+            pcm16Bytes.buffer,
+            pcm16Bytes.byteOffset,
+            pcm16Bytes.byteLength,
+          ).toString("base64"),
+        },
       },
     });
   }

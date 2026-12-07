@@ -628,4 +628,43 @@ describe("server/gemini-live hybrid engine & DelegationCoordinator", () => {
     }>;
     expect(legacyTools[0]!.functionDeclarations[0]!.behavior).toBeUndefined();
   });
+
+  it("streams 16kHz PCM16 using canonical realtimeInput.audio (required by Gemini 4 Live)", () => {
+    let ws: FakeUpstreamWebSocket | null = null;
+    const bridge = new GeminiLiveBridge(
+      {
+        apiKey: "fake",
+        model: "gemini-4-live",
+        voice: "Charon",
+        thinkingLevel: "MEDIUM",
+        systemPrompt: "Test",
+        wsFactory: (url) => {
+          ws = new FakeUpstreamWebSocket(url);
+          return ws;
+        },
+      },
+      {
+        onReady: () => {},
+        onUserTranscript: () => {},
+        onAssistantDelta: () => {},
+        onAssistantAudioPcm24: () => {},
+        onTurnComplete: () => {},
+        onInterrupted: () => {},
+        onToolCall: async () => ({ ok: true }),
+        onError: () => {},
+        onClose: () => {},
+      },
+    );
+    bridge.connect();
+    ws!.triggerOpen();
+    ws!.triggerServerJson({ setupComplete: {} });
+    bridge.sendAudioPcm16(new Uint8Array([1, 2, 3, 4]));
+    const frame = JSON.parse(ws!.sent[1]!) as {
+      realtimeInput?: { audio?: { mimeType?: string; data?: string }; mediaChunks?: unknown };
+    };
+    expect(frame.realtimeInput?.audio?.mimeType).toBe("audio/pcm;rate=16000");
+    expect(frame.realtimeInput?.audio?.data).toBe(Buffer.from([1, 2, 3, 4]).toString("base64"));
+    expect(frame.realtimeInput?.mediaChunks).toBeUndefined();
+    bridge.close();
+  });
 });
