@@ -42,6 +42,23 @@ export const GEMINI_LIVE_VOICES = [
   "Zephyr",
 ] as const;
 
+export const GEMINI_LIVE_MODELS = [
+  "gemini-4-live",
+  "gemini-3.8-live",
+  "gemini-3.8-live-extended-thinking",
+  "gemini-2.5-flash-native-audio-preview-12-2025",
+] as const;
+
+export const GEMINI_LIVE_THINKING_LEVELS = [
+  "MINIMAL",
+  "LOW",
+  "MEDIUM",
+  "HIGH",
+] as const;
+
+export const geminiLiveThinkingLevelSchema = z.enum(GEMINI_LIVE_THINKING_LEVELS);
+export type GeminiLiveThinkingLevel = z.infer<typeof geminiLiveThinkingLevelSchema>;
+
 export const VOICE_LANGUAGES = ["ru-RU", "en-US", "auto"] as const;
 export const VOICE_INPUT_MODES = ["hands-free", "push-to-talk"] as const;
 
@@ -112,6 +129,9 @@ export const sessionOverridesSchema = z.object({
   inputMode: voiceInputModeSchema.optional(),
   bargeInEnabled: z.boolean().optional(),
   voiceId: z.string().min(1).max(128).optional(),
+  geminiLiveModel: z.string().min(3).max(128).optional(),
+  geminiLiveThinkingLevel: geminiLiveThinkingLevelSchema.optional(),
+  selection: voiceSelectionSchema,
 });
 
 export type SessionOverrides = z.infer<typeof sessionOverridesSchema>;
@@ -172,6 +192,9 @@ export type ServerWsMessage =
       effectiveStt: SttProviderId;
       effectiveTts: TtsProviderId;
       activeVoice: string;
+      effectiveGeminiLiveModel?: string;
+      effectiveGeminiLiveThinkingLevel?: GeminiLiveThinkingLevel;
+      effectiveSelection?: VoiceSelection;
       fallbackNotice?: string;
     }
   | {

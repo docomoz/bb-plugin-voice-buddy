@@ -2,6 +2,7 @@ import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
   cloudTtsProviderIdSchema,
+  geminiLiveThinkingLevelSchema,
   sttProviderIdSchema,
   ttsProviderIdSchema,
   voiceEngineModeSchema,
@@ -30,6 +31,7 @@ export const voicePreferencesSchema = z.object({
   bargeInEnabled: z.boolean(),
   liveSilenceGating: z.boolean(),
   geminiLiveModel: z.string().min(3).max(128),
+  geminiLiveThinkingLevel: geminiLiveThinkingLevelSchema,
   geminiLiveVoice: z.string().min(1).max(64),
   yandexVoice: z.string().min(1).max(64),
   yandexEmotion: z.enum(["neutral", "good"]),
@@ -83,6 +85,7 @@ export const configStatusOutputSchema = z.object({
     google: z.string(),
     geminiLive: z.string(),
     geminiLiveModel: z.string(),
+    geminiLiveThinkingLevel: geminiLiveThinkingLevelSchema,
   }),
   keys: z.object({
     geminiApiKey: z.boolean(),
@@ -189,12 +192,14 @@ export const VOICE_BUDDY_RPC_CONTRACT = defineRpcContract({
       .object({
         model: z.string().min(1).max(128).optional(),
         voice: z.string().min(1).max(64).optional(),
+        thinkingLevel: geminiLiveThinkingLevelSchema.optional(),
       })
       .strict(),
     output: z.object({
       ok: z.literal(true),
       model: z.string(),
       voice: z.string(),
+      thinkingLevel: geminiLiveThinkingLevelSchema.optional(),
       handshakeMs: z.number(),
     }),
   },

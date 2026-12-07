@@ -5,9 +5,11 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import {
+  GEMINI_LIVE_MODELS,
   STT_PROVIDER_IDS,
   TTS_PROVIDER_IDS,
   type CloudTtsProviderId,
+  type GeminiLiveThinkingLevel,
   type SttProviderId,
   type TtsProviderId,
   type VoiceInputMode,
@@ -41,6 +43,26 @@ const GEMINI_VOICE_OPTIONS: ReadonlyArray<{ id: string; label: string }> = [
   { id: "Leda", label: "Leda — female, soft" },
   { id: "Orus", label: "Orus — male, calm" },
   { id: "Zephyr", label: "Zephyr — female, light" },
+];
+
+const GEMINI_LIVE_MODEL_OPTIONS: ReadonlyArray<{ id: string; label: string }> = [
+  { id: "gemini-4-live", label: "Gemini 4 Live (Recommended — flagship + thinking)" },
+  { id: "gemini-3.8-live", label: "Gemini 3.8 Live (fast native audio)" },
+  { id: "gemini-3.8-live-extended-thinking", label: "Gemini 3.8 Live Extended Thinking" },
+  {
+    id: "gemini-2.5-flash-native-audio-preview-12-2025",
+    label: "Gemini 2.5 Flash Native Audio (Legacy)",
+  },
+];
+
+const THINKING_LEVEL_OPTIONS: ReadonlyArray<{
+  id: GeminiLiveThinkingLevel;
+  label: string;
+}> = [
+  { id: "MINIMAL", label: "Off" },
+  { id: "LOW", label: "Low" },
+  { id: "MEDIUM", label: "Medium" },
+  { id: "HIGH", label: "High" },
 ];
 
 const STT_OPTION_LABELS: Record<SttProviderId, string> = {
@@ -840,31 +862,109 @@ export function SettingsSection() {
           {activePreset === "gemini-live" && (
             <>
               {renderProviderKeyCard("gemini")}
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="vb-gemini-model"
+                    className="text-xs font-medium text-foreground"
+                  >
+                    Gemini Live Model
+                  </label>
+                  <select
+                    id="vb-gemini-model"
+                    aria-label="Gemini Live model"
+                    value={status.voices.geminiLiveModel}
+                    disabled={savingPrefs}
+                    onChange={(e) =>
+                      void applyPreferences(
+                        { geminiLiveModel: e.target.value },
+                        `Gemini Live model: ${e.target.value}`,
+                      )
+                    }
+                    className="h-9 w-full rounded-md border border-border bg-background px-2.5 text-sm text-foreground"
+                  >
+                    {!(GEMINI_LIVE_MODELS as readonly string[]).includes(
+                      status.voices.geminiLiveModel,
+                    ) && (
+                      <option value={status.voices.geminiLiveModel}>
+                        {status.voices.geminiLiveModel}
+                      </option>
+                    )}
+                    {GEMINI_LIVE_MODEL_OPTIONS.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="vb-gemini-voice"
+                    className="text-xs font-medium text-foreground"
+                  >
+                    Gemini Live Voice
+                  </label>
+                  <select
+                    id="vb-gemini-voice"
+                    aria-label="Gemini Live voice"
+                    value={status.voices.geminiLive}
+                    onChange={(e) =>
+                      void applyPreferences(
+                        { geminiLiveVoice: e.target.value },
+                        `Gemini Live voice: ${e.target.value}`,
+                      )
+                    }
+                    className="h-9 w-full rounded-md border border-border bg-background px-2.5 text-sm text-foreground"
+                  >
+                    {GEMINI_VOICE_OPTIONS.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
               <div className="space-y-1.5">
-                <label
-                  htmlFor="vb-gemini-voice"
-                  className="text-xs font-medium text-foreground"
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-foreground">
+                    Live Thinking Depth (Gemini 4 / 3.8 Live)
+                  </span>
+                  <span className="text-[11px] text-muted-foreground">
+                    Medium balances speed &amp; reasoning; High gives deepest answers
+                  </span>
+                </div>
+                <div
+                  role="group"
+                  aria-label="Gemini Live thinking level"
+                  className="grid grid-cols-4 gap-1.5 rounded-lg border border-border bg-muted/40 p-1"
                 >
-                  Gemini Live Voice
-                </label>
-                <select
-                  id="vb-gemini-voice"
-                  aria-label="Gemini Live voice"
-                  value={status.voices.geminiLive}
-                  onChange={(e) =>
-                    void applyPreferences(
-                      { geminiLiveVoice: e.target.value },
-                      `Gemini Live voice: ${e.target.value}`,
-                    )
-                  }
-                  className="h-9 w-full rounded-md border border-border bg-background px-2.5 text-sm text-foreground"
-                >
-                  {GEMINI_VOICE_OPTIONS.map((v) => (
-                    <option key={v.id} value={v.id}>
-                      {v.label}
-                    </option>
-                  ))}
-                </select>
+                  {THINKING_LEVEL_OPTIONS.map((opt) => {
+                    const active = status.voices.geminiLiveThinkingLevel === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        disabled={savingPrefs}
+                        aria-pressed={active}
+                        onClick={() =>
+                          void applyPreferences(
+                            { geminiLiveThinkingLevel: opt.id },
+                            `Thinking depth: ${opt.label}`,
+                          )
+                        }
+                        className={`rounded-md py-1.5 text-xs font-medium transition-colors ${
+                          active
+                            ? "bg-primary text-primary-foreground shadow-xs"
+                            : "text-muted-foreground hover:text-foreground"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             </>
           )}

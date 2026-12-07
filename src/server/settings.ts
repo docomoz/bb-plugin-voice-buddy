@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  GEMINI_LIVE_THINKING_LEVELS,
   STT_PROVIDER_IDS,
   TTS_PROVIDER_IDS,
   VOICE_ENGINE_MODES,
@@ -7,6 +8,7 @@ import {
   VOICE_LANGUAGES,
   VOICE_PRESET_MODES,
   type CloudTtsProviderId,
+  type GeminiLiveThinkingLevel,
   type SttProviderId,
   type TtsProviderId,
   type VoiceEngineMode,
@@ -24,9 +26,47 @@ import type {
 export const PREFERENCES_KV_KEY = "preferences:v1";
 
 export const DEFAULT_VOICE_SYSTEM_PROMPT =
-  "A live voice conversation is active. Reply concisely in natural spoken language matching the user's language, without long markdown lists, tables, or ASCII diagrams. When writing or showing code, briefly summarize the idea aloud and place the code in a fenced ``` block; keep enumerations to 2–4 key points.";
+  "A live voice conversation is active. Respond as a sharp, senior-level partner in the user's language: give concrete, substantive, insightful answers with zero filler, fluff, or generic disclaimers. Keep spoken phrasing crisp and natural without reading raw markdown tables, URLs, or ASCII diagrams aloud; when writing code, briefly explain the key idea aloud and put code in a fenced ``` block.";
 
-export const DEFAULT_GEMINI_LIVE_MODEL = "gemini-2.5-flash-native-audio-preview-12-2025";
+export const DEFAULT_GEMINI_LIVE_MODEL = "gemini-4-live";
+export const DEFAULT_GEMINI_LIVE_THINKING_LEVEL: GeminiLiveThinkingLevel = "MEDIUM";
+
+export const GEMINI_LIVE_MODEL_CATALOG: ReadonlyArray<{
+  id: string;
+  label: string;
+  shortLabel: string;
+  note: string;
+  supportsThinking: boolean;
+}> = [
+  {
+    id: "gemini-4-live",
+    label: "Gemini 4 Live (Recommended)",
+    shortLabel: "Gemini 4 Live",
+    note: "Flagship real-time native audio + built-in thinking",
+    supportsThinking: true,
+  },
+  {
+    id: "gemini-3.8-live",
+    label: "Gemini 3.8 Live",
+    shortLabel: "Gemini 3.8 Live",
+    note: "Fast real-time native audio",
+    supportsThinking: true,
+  },
+  {
+    id: "gemini-3.8-live-extended-thinking",
+    label: "Gemini 3.8 Live Extended Thinking",
+    shortLabel: "Gemini 3.8 Think",
+    note: "Deep reasoning live model",
+    supportsThinking: true,
+  },
+  {
+    id: "gemini-2.5-flash-native-audio-preview-12-2025",
+    label: "Gemini 2.5 Flash Native Audio (Legacy)",
+    shortLabel: "Gemini 2.5 Flash",
+    note: "Legacy lightweight native audio",
+    supportsThinking: false,
+  },
+];
 
 export const YANDEX_VOICES = [
   "dasha",
@@ -137,6 +177,7 @@ export const DEFAULT_VOICE_PREFERENCES: VoicePreferences = {
   bargeInEnabled: true,
   liveSilenceGating: true,
   geminiLiveModel: DEFAULT_GEMINI_LIVE_MODEL,
+  geminiLiveThinkingLevel: DEFAULT_GEMINI_LIVE_THINKING_LEVEL,
   geminiLiveVoice: "Puck",
   yandexVoice: "alexander",
   yandexEmotion: "neutral",
@@ -273,11 +314,22 @@ export function normalizeSettings(raw: Record<string, unknown>): ResolvedVoiceSe
     }
   }
 
+  const thinkingRaw = str(
+    "geminiLiveThinkingLevel",
+    DEFAULT_VOICE_PREFERENCES.geminiLiveThinkingLevel,
+  ).toUpperCase();
+  const geminiLiveThinkingLevel: GeminiLiveThinkingLevel = (
+    GEMINI_LIVE_THINKING_LEVELS as readonly string[]
+  ).includes(thinkingRaw)
+    ? (thinkingRaw as GeminiLiveThinkingLevel)
+    : DEFAULT_GEMINI_LIVE_THINKING_LEVEL;
+
   return {
     voicePreset,
     voiceEngine,
     geminiApiKey: str("geminiApiKey"),
     geminiLiveModel: str("geminiLiveModel", DEFAULT_GEMINI_LIVE_MODEL) || DEFAULT_GEMINI_LIVE_MODEL,
+    geminiLiveThinkingLevel,
     geminiLiveVoice: str("geminiLiveVoice", "Puck") || "Puck",
     sttProvider,
     ttsProvider,
@@ -319,6 +371,7 @@ export function extractPreferencesFromSettings(s: ResolvedVoiceSettings): VoiceP
     bargeInEnabled: s.bargeInEnabled,
     liveSilenceGating: s.liveSilenceGating,
     geminiLiveModel: s.geminiLiveModel,
+    geminiLiveThinkingLevel: s.geminiLiveThinkingLevel,
     geminiLiveVoice: s.geminiLiveVoice,
     yandexVoice: s.yandexVoice,
     yandexEmotion: s.yandexEmotion,
@@ -533,6 +586,7 @@ export function buildConfigStatus(
       google: s.googleVoice,
       geminiLive: s.geminiLiveVoice,
       geminiLiveModel: s.geminiLiveModel,
+      geminiLiveThinkingLevel: s.geminiLiveThinkingLevel,
     },
     keys: {
       geminiApiKey: s.geminiApiKey.length > 0,

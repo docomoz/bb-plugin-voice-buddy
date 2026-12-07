@@ -39,7 +39,8 @@ function makeConfigStatus(overrides: Partial<ConfigStatusOutput> = {}): ConfigSt
       openaiSttModel: "gpt-4o-mini-transcribe",
       google: "Aoede",
       geminiLive: "Puck",
-      geminiLiveModel: "gemini-2.5-flash-native-audio-preview-12-2025",
+      geminiLiveModel: "gemini-4-live",
+      geminiLiveThinkingLevel: "MEDIUM",
     },
     keys: {
       geminiApiKey: false,
@@ -67,7 +68,10 @@ describe("app UI slots & Guided Setup Studio", () => {
     const app = await loadPluginApp(() => import("../../app.js"));
 
     expect(app.composerCustomizations).toHaveLength(1);
+    expect(app.composerCustomizations[0]!.scopes).toEqual(["thread"]);
     expect(app.composerCustomizations[0]!.actions).toHaveLength(1);
+    expect(app.sidebarFooterActions).toHaveLength(1);
+    expect(app.sidebarFooterActions[0]!.id).toBe("open-voice-buddy");
     expect(app.appOverlays).toHaveLength(1);
     expect(app.settingsSections).toHaveLength(1);
     expect(app.settingsSections[0]!.id).toBe("voice-buddy-studio");
@@ -165,8 +169,22 @@ describe("app UI slots & Guided Setup Studio", () => {
       },
     });
 
-    // Starts fullscreen with Minimize button
+    // Starts fullscreen with unified setup pill + Minimize button
     await slot.findByRole("dialog", { name: /BB Voice Buddy/i });
+
+    // Clicking the unified header setup pill opens the Glass popover with Model, Thinking, and Voice controls
+    const setupPill = await slot.findByRole("button", {
+      name: /Configure voice model, thinking, and BB agent/i,
+    });
+    fireEvent.click(setupPill);
+    await slot.findByRole("region", { name: /Voice and agent settings/i });
+    await slot.findByRole("group", { name: /Gemini Live thinking level/i });
+
+    // Escape closes the popover FIRST without closing the voice overlay
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(voiceBus.getSnapshot().open).toBe(true);
+    expect(slot.queryByRole("region", { name: /Voice and agent settings/i })).toBeNull();
+
     const miniBtn = await slot.findByRole("button", { name: /Minimize Voice Buddy/i });
     fireEvent.click(miniBtn);
 

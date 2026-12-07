@@ -8,7 +8,9 @@ import {
 } from "@get-bb/plugin-sdk";
 import {
   CLOUD_TTS_PROVIDER_IDS,
+  GEMINI_LIVE_THINKING_LEVELS,
   type CloudTtsProviderId,
+  type GeminiLiveThinkingLevel,
 } from "../shared/protocol.js";
 import {
   SECRET_KEY_NAMES,
@@ -49,6 +51,9 @@ function coercePreferenceValue(key: string, rawValue: string): unknown {
       });
     }
     return n;
+  }
+  if (key === "geminiLiveThinkingLevel") {
+    return rawValue.trim().toUpperCase();
   }
   return rawValue;
 }
@@ -113,7 +118,7 @@ export function createVoiceBuddyCli({
           const lines: string[] = [
             `BB Voice Buddy (${bb.pluginId})`,
             `  Preset: ${config.voicePreset} | Engine: ${config.voiceEngine} -> effective: ${config.effectiveEngine}`,
-            `  Gemini Live: ${config.providersReady.geminiLive ? "ready" : "missing key"} (model=${config.voices.geminiLiveModel}, voice=${config.voices.geminiLive})`,
+            `  Gemini Live: ${config.providersReady.geminiLive ? "ready" : "missing key"} (model=${config.voices.geminiLiveModel}, thinking=${config.voices.geminiLiveThinkingLevel}, voice=${config.voices.geminiLive})`,
             `  Cascade STT: ${config.sttProvider} -> effective: ${config.effectiveStt}`,
             `  Cascade TTS: ${config.ttsProvider} -> effective: ${config.effectiveTts}`,
             `  Language: ${config.language} | Input: ${config.inputMode} | Barge-in: ${config.bargeInEnabled ? "on" : "off"}`,
@@ -278,6 +283,11 @@ export function createVoiceBuddyCli({
             type: "string",
             description: "Gemini Live model ID to test",
           },
+          thinking: {
+            type: "enum",
+            values: [...GEMINI_LIVE_THINKING_LEVELS],
+            description: "Gemini Live thinking level (MINIMAL, LOW, MEDIUM, HIGH)",
+          },
           text: {
             type: "string",
             description: "Sample phrase to synthesize (max 300 chars)",
@@ -307,13 +317,16 @@ export function createVoiceBuddyCli({
               apiKey,
               model: input.options.model ?? settings.geminiLiveModel,
               voice: input.options.voice ?? settings.geminiLiveVoice,
+              thinkingLevel:
+                (input.options.thinking as GeminiLiveThinkingLevel | undefined) ??
+                settings.geminiLiveThinkingLevel,
             });
             const payload = { ok: true, ...res };
             return {
               exitCode: 0,
               stdout: input.options.json
                 ? JSON.stringify(payload, null, 2)
-                : `Gemini Live OK: model=${res.model}, voice=${res.voice}, handshake=${res.handshakeMs} ms`,
+                : `Gemini Live OK: model=${res.model}, voice=${res.voice}${res.thinkingLevel ? `, thinking=${res.thinkingLevel}` : ""}, handshake=${res.handshakeMs} ms`,
             };
           }
 

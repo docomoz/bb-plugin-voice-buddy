@@ -1,5 +1,16 @@
+import type { GeminiLiveThinkingLevel } from "../shared/protocol.js";
+
 export const GEMINI_LIVE_WS_URL =
   "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+
+export function modelSupportsThinkingLevel(model: string): boolean {
+  const lower = model.trim().toLowerCase();
+  return (
+    lower.includes("gemini-4") ||
+    lower.includes("gemini-3.8") ||
+    lower.includes("extended-thinking")
+  );
+}
 
 export const DEFAULT_GEMINI_SETUP_TIMEOUT_MS = 12_000;
 export const DEFAULT_CONTEXT_COMPRESSION_TRIGGER_TOKENS = 24_000;
@@ -39,6 +50,7 @@ export interface GeminiLiveSessionOptions {
   apiKey: string;
   model: string;
   voice: string;
+  thinkingLevel?: GeminiLiveThinkingLevel;
   systemPrompt: string;
   threadContextSummary?: string;
   resumptionHandle?: string;
@@ -61,14 +73,17 @@ export function buildHybridSystemInstruction(
 ): string {
   const parts = [
     baseVoicePrompt.trim(),
-    "You are BB Voice Buddy, operating in Hybrid Gemini Live mode inside the BB agentic IDE as a low-latency conversational front-end.",
+    "You are BB Voice Buddy, operating in Hybrid Gemini Live mode inside the BB agentic IDE as a sharp, senior-level real-time voice partner.",
+    "Response quality & depth rules:",
+    "- Never give shallow, generic, or surface-level platitudes. Think through trade-offs, edge cases, and concrete next steps before speaking, while keeping delivery crisp and natural for voice.",
+    "- Match the user's language and technical depth. Go straight to the core insight instead of repeating the question.",
     "Tool delegation rules:",
-    "1. Handle casual conversation, general world knowledge, brainstorming, explanations, and quick advice directly with concise, natural speech matching the user's language—even while a background BB agent task is running.",
-    "2. Whenever the user asks to inspect or act on their workspace, files, repository, terminal, email, calendar, Jira, Confluence, Mattermost, Grafana, or any BB plugin/MCP tool, call `ask_bb_agent`.",
+    "1. Handle direct discussion, architecture trade-offs, brainstorming, and clear explanations yourself with real substance—even while a background BB agent task is running.",
+    "2. Whenever the user asks to inspect or act on their workspace, files, repository, terminal, email, calendar, Jira, Confluence, Mattermost, Grafana, web research, or any BB plugin/MCP tool—or asks for deep multi-file/codebase analysis—call `ask_bb_agent`.",
     "3. Before calling `ask_bb_agent`, briefly tell the user you are handing the task to the BB agent (in the user's language).",
     "4. Fast lookups return immediately, while longer tasks automatically return `status: \"running_in_background\"` after a few seconds so you can keep talking live. NEVER call `ask_bb_agent` again for a request that returned `status: \"running_in_background\"` or `status: \"already_running\"`—you will receive an automatic `[Background BB agent notification]` as soon as it finishes.",
     "5. Only call `cancel_bb_agent_task` when the user explicitly asks you to stop or cancel the running BB agent task.",
-    "6. When summarizing results from `ask_bb_agent`, `get_bb_thread_status`, or a `[Background BB agent notification]`, speak naturally and concisely without reading raw code, paths, or markdown syntax aloud.",
+    "6. When summarizing results from `ask_bb_agent`, `get_bb_thread_status`, or a `[Background BB agent notification]`, speak naturally and substantively without reading raw code, paths, or markdown syntax aloud.",
   ];
 
   if (threadContextSummary?.trim()) {
@@ -83,6 +98,7 @@ export function buildHybridSystemInstruction(
 export function buildGeminiLiveSetupMessage(opts: {
   model: string;
   voice: string;
+  thinkingLevel?: GeminiLiveThinkingLevel;
   systemPrompt: string;
   threadContextSummary?: string;
   includeTools?: boolean;
@@ -92,18 +108,29 @@ export function buildGeminiLiveSetupMessage(opts: {
   compressionTriggerTokens?: number;
   compressionTargetTokens?: number;
 }) {
-  const setup: Record<string, unknown> = {
-    model: normalizeGeminiModelName(opts.model),
-    generationConfig: {
-      responseModalities: ["AUDIO"],
-      speechConfig: {
-        voiceConfig: {
-          prebuiltVoiceConfig: {
-            voiceName: opts.voice || "Puck",
-          },
+  const useThinking =
+    Boolean(opts.thinkingLevel) && modelSupportsThinkingLevel(opts.model);
+
+  const generationConfig: Record<string, unknown> = {
+    responseModalities: ["AUDIO"],
+    speechConfig: {
+      voiceConfig: {
+        prebuiltVoiceConfig: {
+          voiceName: opts.voice || "Puck",
         },
       },
     },
+  };
+
+  if (useThinking && opts.thinkingLevel) {
+    generationConfig.thinkingConfig = {
+      thinkingLevel: opts.thinkingLevel,
+    };
+  }
+
+  const setup: Record<string, unknown> = {
+    model: normalizeGeminiModelName(opts.model),
+    generationConfig,
     systemInstruction: {
       parts: [
         {
@@ -134,13 +161,15 @@ export function buildGeminiLiveSetupMessage(opts: {
   }
 
   if (opts.includeTools !== false) {
+    const behaviorField = useThinking ? { behavior: "NON_BLOCKING" } : {};
     setup.tools = [
       {
         functionDeclarations: [
           {
             name: "ask_bb_agent",
             description:
-              "Delegate a task to the active BB engineering agent (Antigravity, Codex, Claude, etc.) in the workspace thread: code, files, terminal commands, email, calendar, Jira, Confluence, Mattermost, Grafana, and any BB MCP tools. Tasks taking more than a few seconds automatically promote to the background so conversation stays live.",
+              "Delegate a task to the active BB engineering agent (Codex, Claude Code, Antigravity, Kimi, or any connected BB provider) in the workspace thread: code, files, terminal commands, email, calendar, Jira, Confluence, Mattermost, Grafana, web research, and any BB MCP tools. Tasks taking more than a few seconds automatically promote to the background so conversation stays live.",
+            ...behaviorField,
             parameters: {
               type: "OBJECT",
               properties: {
@@ -161,6 +190,7 @@ export function buildGeminiLiveSetupMessage(opts: {
             name: "get_bb_thread_status",
             description:
               "Check the current status of the bound BB thread and fetch the latest agent output (useful for checking on background tasks).",
+            ...behaviorField,
             parameters: {
               type: "OBJECT",
               properties: {},
@@ -170,6 +200,7 @@ export function buildGeminiLiveSetupMessage(opts: {
             name: "cancel_bb_agent_task",
             description:
               "Stop and cancel the currently running or queued BB agent task. Call ONLY when the user explicitly asks to stop or cancel the BB task.",
+            ...behaviorField,
             parameters: {
               type: "OBJECT",
               properties: {},
@@ -245,6 +276,7 @@ export class GeminiLiveBridge {
       const setupPayload = buildGeminiLiveSetupMessage({
         model: this.opts.model,
         voice: this.opts.voice,
+        thinkingLevel: this.opts.thinkingLevel,
         systemPrompt: this.opts.systemPrompt,
         threadContextSummary: this.opts.threadContextSummary,
         resumptionHandle: this.opts.resumptionHandle,
@@ -559,15 +591,23 @@ export async function probeGeminiLiveHandshake(opts: {
   apiKey: string;
   model: string;
   voice: string;
+  thinkingLevel?: GeminiLiveThinkingLevel;
   timeoutMs?: number;
   wsFactory?: WebSocketFactory;
-}): Promise<{ model: string; voice: string; handshakeMs: number }> {
+}): Promise<{
+  model: string;
+  voice: string;
+  thinkingLevel?: GeminiLiveThinkingLevel;
+  handshakeMs: number;
+}> {
   if (!opts.apiKey) {
     throw new Error("Gemini API key (AI Studio) is not configured.");
   }
 
   const startedAt = Date.now();
   const timeoutMs = opts.timeoutMs ?? DEFAULT_GEMINI_SETUP_TIMEOUT_MS;
+  const effectiveThinking =
+    opts.thinkingLevel && modelSupportsThinkingLevel(opts.model) ? opts.thinkingLevel : undefined;
 
   return await new Promise((resolve, reject) => {
     let settled = false;
@@ -583,6 +623,7 @@ export async function probeGeminiLiveHandshake(opts: {
         apiKey: opts.apiKey,
         model: opts.model,
         voice: opts.voice,
+        thinkingLevel: effectiveThinking,
         systemPrompt: "Handshake test.",
         setupTimeoutMs: timeoutMs,
         wsFactory: opts.wsFactory,
@@ -597,6 +638,7 @@ export async function probeGeminiLiveHandshake(opts: {
           resolve({
             model: opts.model,
             voice: opts.voice,
+            ...(effectiveThinking ? { thinkingLevel: effectiveThinking } : {}),
             handshakeMs,
           });
         },

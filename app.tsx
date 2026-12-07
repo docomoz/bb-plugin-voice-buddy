@@ -51,9 +51,20 @@ function VoiceBuddyComposerButton() {
 }
 
 export default definePluginApp((app) => {
+  // Primary app-wide entry point in BB's sidebar footer (works from any screen)
+  app.slots.sidebarFooterAction({
+    id: "open-voice-buddy",
+    title: "Open BB Voice Buddy",
+    icon: "voice-buddy",
+    run() {
+      voiceBus.openAuto();
+    },
+  });
+
+  // In-thread composer button only (keeps New Thread prompt area clean; inherits thread's model)
   app.composer.customize({
     id: "voice-buddy-composer",
-    scopes: ["thread", "new-thread"],
+    scopes: ["thread"],
     actions: [
       {
         id: "open-voice-buddy",
@@ -62,15 +73,13 @@ export default definePluginApp((app) => {
     ],
   });
 
-  app.composer.experimental_registerCommand({
+  // Global command + Cmd/Ctrl+Shift+V shortcut (works across every BB surface)
+  app.commands.register({
     id: "open-voice-buddy",
-    title: "Open Voice Buddy",
+    title: "Open BB Voice Buddy",
     defaultShortcut: { key: "v", mod: true, shift: true },
-    run({ composer }) {
-      voiceBus.open({
-        scope: composer.scope,
-        selection: extractSelection(composer),
-      });
+    run({ threadId, projectId }) {
+      voiceBus.openAuto({ threadId, projectId });
     },
   });
 

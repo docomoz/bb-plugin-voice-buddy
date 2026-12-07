@@ -10,24 +10,34 @@ import {
 import { createPortal } from "react-dom";
 import {
   experimental_ProviderIcon as ProviderIcon,
+  experimental_ProviderModelPicker as ProviderModelPicker,
   experimental_usePluginId as usePluginId,
   experimental_useProviders as useProviders,
+  useBbContext,
   useBbNavigate,
+  useComposers,
   useRpc,
+  type ExperimentalProviderModelPickerValue,
+  type PluginComposerApi,
 } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { usePortalScopeProps } from "@/lib/portal-scope";
 import {
+  GEMINI_LIVE_MODELS,
+  GEMINI_LIVE_THINKING_LEVELS,
   GEMINI_LIVE_VOICES,
   STT_PROVIDER_IDS,
   TTS_PROVIDER_IDS,
   type CloudTtsProviderId,
+  type GeminiLiveThinkingLevel,
   type ServerWsMessage,
   type SttProviderId,
   type TtsProviderId,
   type VoiceEngineMode,
   type VoiceInputMode,
+  type VoiceScope,
+  type VoiceSelection,
   type VoiceSessionState,
 } from "../shared/protocol.js";
 import type { VoiceBuddyRpcContract, VoiceInfo } from "../shared/rpc.js";
@@ -44,6 +54,7 @@ import {
   MicIcon,
   MicOffIcon,
   MinimizeIcon,
+  SettingsSlidersIcon,
   StopSquareIcon,
   ThreadLinkIcon,
   VoiceBuddyIcon,
@@ -81,6 +92,58 @@ const TTS_LABELS: Record<TtsProviderId, string> = {
   openai: "OpenAI TTS",
   google: "Google Chirp 3",
 };
+
+const GEMINI_LIVE_MODEL_LABELS: Record<string, { full: string; short: string }> = {
+  "gemini-4-live": { full: "Gemini 4 Live (Recommended)", short: "Gemini 4 Live" },
+  "gemini-3.8-live": { full: "Gemini 3.8 Live", short: "Gemini 3.8 Live" },
+  "gemini-3.8-live-extended-thinking": {
+    full: "Gemini 3.8 Live Extended Thinking",
+    short: "Gemini 3.8 Think",
+  },
+  "gemini-2.5-flash-native-audio-preview-12-2025": {
+    full: "Gemini 2.5 Flash Native Audio (Legacy)",
+    short: "Gemini 2.5 Flash",
+  },
+};
+
+const THINKING_LEVEL_META: Record<
+  GeminiLiveThinkingLevel,
+  { short: string; label: string; hint: string }
+> = {
+  MINIMAL: { short: "Off", label: "Off", hint: "Fastest (~0.4s), minimal reasoning" },
+  LOW: { short: "Low", label: "Low", hint: "Light reasoning, low latency" },
+  MEDIUM: { short: "Med", label: "Med", hint: "Balanced depth & speed (recommended)" },
+  HIGH: { short: "High", label: "High", hint: "Deepest reasoning for complex topics" },
+};
+
+function liveModelSupportsThinking(model: string): boolean {
+  const lower = model.trim().toLowerCase();
+  return (
+    lower.includes("gemini-4") ||
+    lower.includes("gemini-3.8") ||
+    lower.includes("extended-thinking")
+  );
+}
+
+function shortLiveModelLabel(model: string): string {
+  return GEMINI_LIVE_MODEL_LABELS[model]?.short ?? model.replace(/^models\//, "");
+}
+
+function extractSelectionFromComposer(composer: PluginComposerApi | undefined): VoiceSelection {
+  const sel = composer?.selection;
+  if (!sel) return null;
+  return {
+    ...(sel.projectId ? { projectId: sel.projectId } : {}),
+    ...(sel.environment
+      ? { environment: sel.environment as unknown as Record<string, unknown> }
+      : {}),
+    ...(sel.providerId ? { providerId: sel.providerId } : {}),
+    ...(sel.model ? { model: sel.model } : {}),
+    ...(sel.reasoningLevel ? { reasoningLevel: sel.reasoningLevel } : {}),
+    ...(sel.serviceTier ? { serviceTier: sel.serviceTier } : {}),
+    ...(sel.permissionMode ? { permissionMode: sel.permissionMode } : {}),
+  };
+}
 
 const LIVE_BATCH_FRAMES = 5; // 5 * 20ms = 100ms chunks -> 3200 bytes PCM16
 
@@ -187,13 +250,57 @@ function formatStateLabel(
 
 export function VoiceOverlay() {
   const bus = useVoiceBus();
+  const bbCtx = useBbContext();
+  const composers = useComposers();
+
   if (!bus.open || !bus.request) {
     return null;
   }
-  return <VoiceOverlaySession key={bus.request.launchId} request={bus.request} />;
+
+  const req = bus.request;
+  let resolvedScope: VoiceScope;
+  let resolvedSelection: VoiceSelection = req.selection;
+
+  if (req.scope) {
+    resolvedScope = req.scope;
+  } else {
+    const activeThreadId = req.hint?.threadId ?? bbCtx.threadId ?? null;
+    const activeProjectId = req.hint?.projectId ?? bbCtx.projectId ?? null;
+    if (activeThreadId) {
+      resolvedScope = { kind: "thread", threadId: activeThreadId };
+    } else {
+      resolvedScope = { kind: "new-thread", projectId: activeProjectId };
+    }
+  }
+
+  if (!resolvedSelection && composers.length > 0) {
+    const matchingComposer =
+      resolvedScope.kind === "thread" || resolvedScope.kind === "queued-message"
+        ? composers.find(
+            (c) =>
+              (c.scope.kind === "thread" || c.scope.kind === "queued-message") &&
+              c.scope.threadId === resolvedScope.threadId,
+          ) ?? composers[0]
+        : composers.find((c) => c.scope.kind === "new-thread") ?? composers[0];
+    resolvedSelection = extractSelectionFromComposer(matchingComposer);
+  }
+
+  return (
+    <VoiceOverlaySession
+      key={req.launchId}
+      initialScope={resolvedScope}
+      initialSelection={resolvedSelection}
+    />
+  );
 }
 
-function VoiceOverlaySession({ request }: { request: VoiceLaunchRequest }) {
+function VoiceOverlaySession({
+  initialScope,
+  initialSelection,
+}: {
+  initialScope: VoiceScope;
+  initialSelection: VoiceSelection;
+}) {
   const pluginId = usePluginId();
   const portalScopeProps = usePortalScopeProps();
   const navigate = useBbNavigate();
@@ -205,13 +312,17 @@ function VoiceOverlaySession({ request }: { request: VoiceLaunchRequest }) {
   const [sessionState, setSessionState] = useState<VoiceSessionState>("idle");
   const [stateDetail, setStateDetail] = useState<string | null>(null);
   const [boundThreadId, setBoundThreadId] = useState<string | null>(
-    request.scope.kind === "thread" || request.scope.kind === "queued-message"
-      ? request.scope.threadId
+    initialScope.kind === "thread" || initialScope.kind === "queued-message"
+      ? initialScope.threadId
       : null,
   );
+  const [activeSelection, setActiveSelection] = useState<VoiceSelection>(initialSelection);
   const [effectiveEngine, setEffectiveEngine] = useState<VoiceEngineMode>("cascade");
   const [effectiveStt, setEffectiveStt] = useState<SttProviderId>("bb-builtin");
   const [effectiveTts, setEffectiveTts] = useState<TtsProviderId>("browser");
+  const [effectiveLiveModel, setEffectiveLiveModel] = useState<string>("gemini-4-live");
+  const [effectiveLiveThinking, setEffectiveLiveThinking] =
+    useState<GeminiLiveThinkingLevel>("MEDIUM");
   const [activeVoice, setActiveVoice] = useState<string>("browser");
   const [cloudVoices, setCloudVoices] = useState<VoiceInfo[]>([]);
   const [inputMode, setInputMode] = useState<VoiceInputMode>("hands-free");
@@ -219,6 +330,7 @@ function VoiceOverlaySession({ request }: { request: VoiceLaunchRequest }) {
   const [muted, setMuted] = useState(false);
   const [isCapturingSpeech, setIsCapturingSpeech] = useState(false);
   const [showCaptions, setShowCaptions] = useState(false);
+  const [controlsOpen, setControlsOpen] = useState(false);
   const [minimized, setMinimized] = useState(false);
   const [miniPos, setMiniPos] = useState<MiniPosition | null>(() => loadSavedMiniPosition());
   const [captions, setCaptions] = useState<CaptionEntry[]>([]);
@@ -247,6 +359,10 @@ function VoiceOverlaySession({ request }: { request: VoiceLaunchRequest }) {
 
   const boundThreadIdRef = useRef<string | null>(boundThreadId);
   boundThreadIdRef.current = boundThreadId;
+  const activeSelectionRef = useRef<VoiceSelection>(activeSelection);
+  activeSelectionRef.current = activeSelection;
+  const controlsOpenRef = useRef<boolean>(controlsOpen);
+  controlsOpenRef.current = controlsOpen;
   const engineRef = useRef<VoiceEngineMode>(effectiveEngine);
   engineRef.current = effectiveEngine;
   const inputModeRef = useRef<VoiceInputMode>(inputMode);
@@ -269,6 +385,8 @@ function VoiceOverlaySession({ request }: { request: VoiceLaunchRequest }) {
         setEffectiveEngine(res.effectiveEngine);
         setEffectiveStt(res.effectiveStt);
         setEffectiveTts(res.effectiveTts);
+        setEffectiveLiveModel(res.voices.geminiLiveModel);
+        setEffectiveLiveThinking(res.voices.geminiLiveThinkingLevel);
         setInputMode(res.inputMode);
         setBargeInEnabled(res.bargeInEnabled);
         bargeInRef.current = res.bargeInEnabled;
@@ -432,13 +550,20 @@ function VoiceOverlaySession({ request }: { request: VoiceLaunchRequest }) {
           setEffectiveStt(msg.effectiveStt);
           setEffectiveTts(msg.effectiveTts);
           setActiveVoice(msg.activeVoice);
+          if (msg.effectiveGeminiLiveModel) {
+            setEffectiveLiveModel(msg.effectiveGeminiLiveModel);
+          }
+          if (msg.effectiveGeminiLiveThinkingLevel) {
+            setEffectiveLiveThinking(msg.effectiveGeminiLiveThinkingLevel);
+          }
+          if (msg.effectiveSelection !== undefined) {
+            setActiveSelection(msg.effectiveSelection);
+          }
           liveBatchRef.current = [];
           vad.updateConfig({
             maxUtteranceMs: msg.effectiveStt === "yandex" ? 26_000 : 55_000,
           });
-          if (msg.threadId) {
-            setBoundThreadId(msg.threadId);
-          }
+          setBoundThreadId(msg.threadId);
           setBannerNotice(msg.fallbackNotice ?? null);
           break;
         }
@@ -559,11 +684,11 @@ function VoiceOverlaySession({ request }: { request: VoiceLaunchRequest }) {
         const scope =
           isReconnect && currentThreadId
             ? ({ kind: "thread", threadId: currentThreadId } as const)
-            : request.scope;
+            : initialScope;
         ws.sendJson({
           type: "session.start",
           scope,
-          selection: request.selection ?? null,
+          selection: activeSelectionRef.current ?? null,
           overrides: {
             inputMode: inputModeRef.current,
           },
@@ -666,7 +791,7 @@ function VoiceOverlaySession({ request }: { request: VoiceLaunchRequest }) {
       liveGateRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pluginId, request.launchId]);
+  }, [pluginId]);
 
   useEffect(() => {
     vadRef.current?.updateConfig({ inputMode });
@@ -753,6 +878,10 @@ function VoiceOverlaySession({ request }: { request: VoiceLaunchRequest }) {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
+        if (controlsOpenRef.current) {
+          setControlsOpen(false);
+          return;
+        }
         handleClose();
         return;
       }
@@ -796,36 +925,100 @@ function VoiceOverlaySession({ request }: { request: VoiceLaunchRequest }) {
     };
   }, [handleClose, inputMode, minimized, startPttHold, stopPttHold]);
 
+  const fallbackProvider = useMemo(
+    () =>
+      providersState.providers.find((p) => p.available) ?? providersState.providers[0] ?? null,
+    [providersState.providers],
+  );
+
   const activeProvider = useMemo(() => {
-    const providerId = request.selection?.providerId;
+    const providerId = activeSelection?.providerId;
+    if (!providerId) return fallbackProvider;
+    return providersState.providers.find((p) => p.id === providerId) ?? fallbackProvider;
+  }, [providersState.providers, activeSelection?.providerId, fallbackProvider]);
+
+  const pickerValue = useMemo<ExperimentalProviderModelPickerValue | null>(() => {
+    const providerId = activeSelection?.providerId || fallbackProvider?.id;
     if (!providerId) return null;
-    return providersState.providers.find((p) => p.id === providerId) ?? null;
-  }, [providersState.providers, request.selection?.providerId]);
+    return {
+      providerId,
+      model: activeSelection?.model || "",
+      reasoningLevel: (activeSelection?.reasoningLevel ||
+        "medium") as ExperimentalProviderModelPickerValue["reasoningLevel"],
+      ...(activeSelection?.serviceTier
+        ? {
+            serviceTier: activeSelection.serviceTier as ExperimentalProviderModelPickerValue["serviceTier"],
+          }
+        : {}),
+    };
+  }, [activeSelection, fallbackProvider]);
 
   const handleSessionOverride = (patch: {
     engine?: VoiceEngineMode;
     sttProvider?: SttProviderId;
     ttsProvider?: TtsProviderId;
     voiceId?: string;
+    geminiLiveModel?: string;
+    geminiLiveThinkingLevel?: GeminiLiveThinkingLevel;
+    selection?: VoiceSelection;
   }) => {
     if (patch.engine) {
       playerRef.current?.stopImmediately();
       liveBatchRef.current = [];
       toast.info(
         patch.engine === "gemini-live"
-          ? "Switching to Gemini Live Hybrid (~0.4s)…"
-          : "Switching to Cascade mode (direct BB agent)",
+          ? "Switched to Gemini Live (~0.4s + BB)"
+          : "Switched to Cascade (direct BB agent)",
       );
+      void rpc
+        .call("updatePreferences", {
+          voiceEngine: patch.engine,
+          voicePreset: patch.engine === "gemini-live" ? "gemini-live" : "studio-cascade",
+        })
+        .catch(() => {});
+    }
+    if (patch.geminiLiveModel) {
+      setEffectiveLiveModel(patch.geminiLiveModel);
+      toast.info(`Voice model: ${shortLiveModelLabel(patch.geminiLiveModel)}`);
+      void rpc
+        .call("updatePreferences", { geminiLiveModel: patch.geminiLiveModel })
+        .catch(() => {});
+    }
+    if (patch.geminiLiveThinkingLevel) {
+      setEffectiveLiveThinking(patch.geminiLiveThinkingLevel);
+      toast.info(`Thinking: ${THINKING_LEVEL_META[patch.geminiLiveThinkingLevel].label}`);
+      void rpc
+        .call("updatePreferences", {
+          geminiLiveThinkingLevel: patch.geminiLiveThinkingLevel,
+        })
+        .catch(() => {});
     }
     if (patch.sttProvider) {
-      toast.info(`STT switched to ${STT_LABELS[patch.sttProvider]}`);
+      toast.info(`STT: ${STT_LABELS[patch.sttProvider]}`);
+      void rpc.call("updatePreferences", { sttProvider: patch.sttProvider }).catch(() => {});
     }
     if (patch.ttsProvider) {
-      toast.info(`TTS switched to ${TTS_LABELS[patch.ttsProvider]}`);
+      toast.info(`TTS: ${TTS_LABELS[patch.ttsProvider]}`);
+      void rpc.call("updatePreferences", { ttsProvider: patch.ttsProvider }).catch(() => {});
     }
     if (patch.voiceId) {
       setActiveVoice(patch.voiceId);
       toast.info(`Voice: ${patch.voiceId}`);
+      if (effectiveEngine === "gemini-live") {
+        void rpc.call("updatePreferences", { geminiLiveVoice: patch.voiceId }).catch(() => {});
+      }
+    }
+    if (patch.selection !== undefined) {
+      const prevProviderId = activeSelection?.providerId;
+      const nextProviderId = patch.selection?.providerId;
+      setActiveSelection(patch.selection);
+      const nextProv = providersState.providers.find((p) => p.id === nextProviderId);
+      const label = patch.selection?.model || nextProv?.displayName || nextProviderId || "BB Agent";
+      if (prevProviderId && nextProviderId && prevProviderId !== nextProviderId && boundThreadId) {
+        toast.info(`BB Agent: ${label} (next task starts a fresh thread)`);
+      } else {
+        toast.info(`BB Agent: ${label}`);
+      }
     }
     wsRef.current?.sendJson({
       type: "session.update",
@@ -879,122 +1072,311 @@ function VoiceOverlaySession({ request }: { request: VoiceLaunchRequest }) {
             <VoiceBuddyIcon className="size-4" />
           </div>
           <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <span className="text-sm font-semibold tracking-tight">BB Voice Buddy</span>
-              {activeProvider ? (
-                <span className="inline-flex items-center gap-1 rounded-full border border-border bg-card px-2 py-0.5 text-xs text-muted-foreground">
-                  <ProviderIcon providerKind="agent" provider={activeProvider} className="size-3.5" />
-                  <span className="truncate max-w-[140px]">
-                    {request.selection?.model || activeProvider.displayName}
-                  </span>
-                </span>
-              ) : request.selection?.model ? (
-                <span className="inline-flex items-center rounded-full border border-border bg-card px-2 py-0.5 text-xs text-muted-foreground">
-                  {request.selection.model}
-                </span>
-              ) : null}
-            </div>
+            <span className="block truncate text-sm font-semibold tracking-tight">
+              BB Voice Buddy
+            </span>
             <p className="truncate text-xs text-muted-foreground">
               {boundThreadId ? `Thread ${boundThreadId}` : "New voice thread"}
             </p>
           </div>
         </div>
 
-        {/* Engine / Voice / Provider controls (explicitly non-draggable so clicks & selects work cleanly) */}
-        <div style={NO_DRAG_REGION_STYLE} className="flex flex-wrap items-center gap-2">
-          <select
-            aria-label="Voice engine"
-            value={effectiveEngine}
-            onChange={(e) =>
-              handleSessionOverride({ engine: e.target.value as VoiceEngineMode })
-            }
-            className="h-8 rounded-md border border-border bg-card px-2 text-xs font-medium text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
+        {/* Clean 3-button header: unified setup pill (opens Glass popover), Mini, Close */}
+        <div style={NO_DRAG_REGION_STYLE} className="relative flex items-center gap-2">
+          <button
+            type="button"
+            aria-label="Configure voice model, thinking, and BB agent"
+            aria-expanded={controlsOpen}
+            onClick={() => setControlsOpen((prev) => !prev)}
+            className={`inline-flex h-8 max-w-[340px] items-center gap-2 rounded-full border px-3 text-xs font-medium transition-colors focus:outline-none focus:ring-2 focus:ring-ring ${
+              controlsOpen
+                ? "border-primary/50 bg-primary/10 text-foreground"
+                : "border-border bg-card/85 text-foreground hover:bg-accent/60"
+            }`}
           >
-            <option value="cascade">Cascade (BB agent)</option>
-            <option value="gemini-live" disabled={!geminiReady}>
-              Gemini Live (~0.4s + BB){!geminiReady ? " (no key)" : ""}
-            </option>
-          </select>
+            <SettingsSlidersIcon className="size-3.5 shrink-0 text-primary" />
+            <span className="truncate">
+              {effectiveEngine === "gemini-live"
+                ? `${shortLiveModelLabel(effectiveLiveModel)}${
+                    liveModelSupportsThinking(effectiveLiveModel)
+                      ? ` · ${THINKING_LEVEL_META[effectiveLiveThinking].short}`
+                      : ""
+                  }`
+                : `Cascade · ${TTS_LABELS[effectiveTts]}`}
+            </span>
+            {activeProvider && (
+              <>
+                <span className="text-border">|</span>
+                <span className="inline-flex min-w-0 items-center gap-1 text-muted-foreground">
+                  <ProviderIcon providerKind="agent" provider={activeProvider} className="size-3.5 shrink-0" />
+                  <span className="hidden max-w-[96px] truncate sm:inline">
+                    {activeSelection?.model || activeProvider.displayName}
+                  </span>
+                </span>
+              </>
+            )}
+          </button>
 
-          {effectiveEngine === "gemini-live" ? (
-            <select
-              aria-label="Gemini Live voice"
-              value={activeVoice}
-              onChange={(e) => handleSessionOverride({ voiceId: e.target.value })}
-              className="h-8 rounded-md border border-border bg-card px-2 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
-            >
-              {GEMINI_LIVE_VOICES.map((v) => (
-                <option key={v} value={v}>
-                  Voice: {v}
-                </option>
-              ))}
-            </select>
-          ) : (
+          {controlsOpen && (
             <>
-              <select
-                aria-label="STT provider"
-                value={effectiveStt}
-                onChange={(e) =>
-                  handleSessionOverride({ sttProvider: e.target.value as SttProviderId })
-                }
-                className="h-8 rounded-md border border-border bg-card px-2 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
+              {/* Click-away backdrop behind popover (Radix portals from ProviderModelPicker render above) */}
+              <div
+                aria-hidden="true"
+                className="fixed inset-0 z-40"
+                onClick={() => setControlsOpen(false)}
+              />
+              <div
+                role="region"
+                aria-label="Voice and agent settings"
+                className="absolute right-0 top-10 z-50 w-[336px] max-w-[calc(100vw-24px)] rounded-2xl border border-white/20 bg-card/95 p-3.5 text-foreground shadow-[0_22px_56px_-14px_rgba(0,0,0,0.36)] ring-1 ring-border/60 backdrop-blur-2xl"
               >
-                {STT_PROVIDER_IDS.map((id) => {
-                  const ready = readyProviders ? readyProviders.stt[id] : true;
-                  return (
-                    <option key={id} value={id} disabled={!ready}>
-                      {STT_LABELS[id]}
-                      {!ready ? " (no key)" : ""}
-                    </option>
-                  );
-                })}
-              </select>
+                <div className="space-y-3.5">
+                  {/* 1. Voice Mode */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+                      <span>Voice Mode</span>
+                      <span className="font-normal normal-case">
+                        {effectiveEngine === "gemini-live" ? "Real-time audio" : "Direct BB model"}
+                      </span>
+                    </div>
+                    <div
+                      role="group"
+                      aria-label="Voice engine"
+                      className="grid grid-cols-2 gap-1 rounded-xl border border-border/80 bg-background/70 p-1"
+                    >
+                      <button
+                        type="button"
+                        disabled={!geminiReady}
+                        aria-pressed={effectiveEngine === "gemini-live"}
+                        onClick={() => handleSessionOverride({ engine: "gemini-live" })}
+                        className={`rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                          effectiveEngine === "gemini-live"
+                            ? "bg-primary text-primary-foreground shadow-xs"
+                            : "text-muted-foreground hover:text-foreground"
+                        }`}
+                      >
+                        Gemini Live{!geminiReady ? " (no key)" : ""}
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={effectiveEngine === "cascade"}
+                        onClick={() => handleSessionOverride({ engine: "cascade" })}
+                        className={`rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                          effectiveEngine === "cascade"
+                            ? "bg-primary text-primary-foreground shadow-xs"
+                            : "text-muted-foreground hover:text-foreground"
+                        }`}
+                      >
+                        Cascade
+                      </button>
+                    </div>
+                  </div>
 
-              <select
-                aria-label="TTS provider"
-                value={effectiveTts}
-                onChange={(e) =>
-                  handleSessionOverride({ ttsProvider: e.target.value as TtsProviderId })
-                }
-                className="h-8 rounded-md border border-border bg-card px-2 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
-              >
-                {TTS_PROVIDER_IDS.map((id) => {
-                  const ready = readyProviders ? readyProviders.tts[id] : true;
-                  return (
-                    <option key={id} value={id} disabled={!ready}>
-                      {TTS_LABELS[id]}
-                      {!ready ? " (no key)" : ""}
-                    </option>
-                  );
-                })}
-              </select>
+                  {/* 2. Voice Model + Thinking + Voice (or Cascade STT/TTS) */}
+                  {effectiveEngine === "gemini-live" ? (
+                    <div className="space-y-3 border-t border-border/60 pt-3">
+                      <div className="grid grid-cols-2 gap-2">
+                        <label className="space-y-1">
+                          <span className="block text-[11px] font-medium text-muted-foreground">
+                            Live Model
+                          </span>
+                          <select
+                            aria-label="Gemini Live model"
+                            value={effectiveLiveModel}
+                            onChange={(e) =>
+                              handleSessionOverride({ geminiLiveModel: e.target.value })
+                            }
+                            className="h-8 w-full rounded-lg border border-border bg-background/80 px-2 text-xs font-medium text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
+                          >
+                            {!(GEMINI_LIVE_MODELS as readonly string[]).includes(
+                              effectiveLiveModel,
+                            ) && (
+                              <option value={effectiveLiveModel}>{effectiveLiveModel}</option>
+                            )}
+                            {GEMINI_LIVE_MODELS.map((m) => (
+                              <option key={m} value={m}>
+                                {GEMINI_LIVE_MODEL_LABELS[m]?.short ?? m}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
 
-              {effectiveTts !== "browser" && cloudVoices.length > 0 && (
-                <select
-                  aria-label="Cloud TTS voice"
-                  value={activeVoice}
-                  onChange={(e) => handleSessionOverride({ voiceId: e.target.value })}
-                  className="h-8 max-w-[160px] rounded-md border border-border bg-card px-2 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
-                >
-                  {!cloudVoices.some((v) => v.id === activeVoice) && activeVoice && (
-                    <option value={activeVoice}>{activeVoice}</option>
+                        <label className="space-y-1">
+                          <span className="block text-[11px] font-medium text-muted-foreground">
+                            Voice
+                          </span>
+                          <select
+                            aria-label="Gemini Live voice"
+                            value={activeVoice}
+                            onChange={(e) => handleSessionOverride({ voiceId: e.target.value })}
+                            className="h-8 w-full rounded-lg border border-border bg-background/80 px-2 text-xs font-medium text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
+                          >
+                            {GEMINI_LIVE_VOICES.map((v) => (
+                              <option key={v} value={v}>
+                                {v}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      </div>
+
+                      {liveModelSupportsThinking(effectiveLiveModel) && (
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between text-[11px]">
+                            <span className="font-medium text-muted-foreground">Thinking</span>
+                            <span className="text-muted-foreground/80">
+                              {THINKING_LEVEL_META[effectiveLiveThinking].hint}
+                            </span>
+                          </div>
+                          <div
+                            role="group"
+                            aria-label="Gemini Live thinking level"
+                            className="grid grid-cols-4 gap-1 rounded-xl border border-border/80 bg-background/70 p-1"
+                          >
+                            {GEMINI_LIVE_THINKING_LEVELS.map((lvl) => (
+                              <button
+                                key={lvl}
+                                type="button"
+                                aria-pressed={effectiveLiveThinking === lvl}
+                                onClick={() =>
+                                  handleSessionOverride({ geminiLiveThinkingLevel: lvl })
+                                }
+                                className={`rounded-lg py-1 text-xs font-medium transition-colors ${
+                                  effectiveLiveThinking === lvl
+                                    ? "bg-primary text-primary-foreground shadow-xs"
+                                    : "text-muted-foreground hover:text-foreground"
+                                }`}
+                              >
+                                {THINKING_LEVEL_META[lvl].label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5 border-t border-border/60 pt-3">
+                      <div className="grid grid-cols-2 gap-2">
+                        <label className="space-y-1">
+                          <span className="block text-[11px] font-medium text-muted-foreground">
+                            Speech-to-Text
+                          </span>
+                          <select
+                            aria-label="STT provider"
+                            value={effectiveStt}
+                            onChange={(e) =>
+                              handleSessionOverride({ sttProvider: e.target.value as SttProviderId })
+                            }
+                            className="h-8 w-full rounded-lg border border-border bg-background/80 px-2 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
+                          >
+                            {STT_PROVIDER_IDS.map((id) => {
+                              const ready = readyProviders ? readyProviders.stt[id] : true;
+                              return (
+                                <option key={id} value={id} disabled={!ready}>
+                                  {STT_LABELS[id]}
+                                  {!ready ? " (no key)" : ""}
+                                </option>
+                              );
+                            })}
+                          </select>
+                        </label>
+
+                        <label className="space-y-1">
+                          <span className="block text-[11px] font-medium text-muted-foreground">
+                            Text-to-Speech
+                          </span>
+                          <select
+                            aria-label="TTS provider"
+                            value={effectiveTts}
+                            onChange={(e) =>
+                              handleSessionOverride({ ttsProvider: e.target.value as TtsProviderId })
+                            }
+                            className="h-8 w-full rounded-lg border border-border bg-background/80 px-2 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
+                          >
+                            {TTS_PROVIDER_IDS.map((id) => {
+                              const ready = readyProviders ? readyProviders.tts[id] : true;
+                              return (
+                                <option key={id} value={id} disabled={!ready}>
+                                  {TTS_LABELS[id]}
+                                  {!ready ? " (no key)" : ""}
+                                </option>
+                              );
+                            })}
+                          </select>
+                        </label>
+                      </div>
+
+                      {effectiveTts !== "browser" && cloudVoices.length > 0 && (
+                        <label className="block space-y-1">
+                          <span className="block text-[11px] font-medium text-muted-foreground">
+                            Voice
+                          </span>
+                          <select
+                            aria-label="Cloud TTS voice"
+                            value={activeVoice}
+                            onChange={(e) => handleSessionOverride({ voiceId: e.target.value })}
+                            className="h-8 w-full rounded-lg border border-border bg-background/80 px-2 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
+                          >
+                            {!cloudVoices.some((v) => v.id === activeVoice) && activeVoice && (
+                              <option value={activeVoice}>{activeVoice}</option>
+                            )}
+                            {cloudVoices.map((v) => (
+                              <option key={v.id} value={v.id}>
+                                {v.label}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      )}
+                    </div>
                   )}
-                  {cloudVoices.map((v) => (
-                    <option key={v.id} value={v.id}>
-                      {v.label}
-                    </option>
-                  ))}
-                </select>
-              )}
+
+                  {/* 3. Universal BB Agent & Model Picker (works with Codex, Claude Code, Kimi, Antigravity, etc.) */}
+                  {pickerValue && (
+                    <div className="space-y-1.5 border-t border-border/60 pt-3">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="font-semibold uppercase tracking-wide text-muted-foreground">
+                          BB Agent
+                        </span>
+                        <span className="text-muted-foreground/80">
+                          {effectiveEngine === "gemini-live"
+                            ? "Tools & deep tasks"
+                            : "Answers directly"}
+                        </span>
+                      </div>
+                      <ProviderModelPicker
+                        value={pickerValue}
+                        allowProviderChange
+                        align="end"
+                        className="w-full justify-between"
+                        onChange={(next) => {
+                          handleSessionOverride({
+                            selection: {
+                              ...(activeSelection ?? {}),
+                              providerId: next.providerId,
+                              model: next.model,
+                              reasoningLevel: next.reasoningLevel,
+                              ...(next.serviceTier ? { serviceTier: next.serviceTier } : {}),
+                            },
+                          });
+                        }}
+                      />
+                    </div>
+                  )}
+                </div>
+              </div>
             </>
           )}
 
           <Button
             variant="outline"
             size="sm"
-            className="h-8 gap-1.5 rounded-md px-2.5 text-xs font-medium"
+            className="h-8 gap-1.5 rounded-full px-3 text-xs font-medium"
             aria-label="Minimize Voice Buddy"
-            onClick={() => setMinimized(true)}
+            onClick={() => {
+              setControlsOpen(false);
+              setMinimized(true);
+            }}
           >
             <MinimizeIcon className="size-3.5" />
             <span>Mini</span>
@@ -1003,7 +1385,7 @@ function VoiceOverlaySession({ request }: { request: VoiceLaunchRequest }) {
           <Button
             variant="outline"
             size="sm"
-            className="h-8 gap-1.5 rounded-md px-2.5 text-xs font-medium"
+            className="h-8 gap-1.5 rounded-full px-3 text-xs font-medium"
             aria-label="Close Voice Buddy"
             onClick={handleClose}
           >

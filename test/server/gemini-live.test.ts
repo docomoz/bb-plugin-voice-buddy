@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import {
   GeminiLiveBridge,
+  buildGeminiLiveSetupMessage,
   type MinimalWebSocket,
 } from "../../src/server/gemini-live-bridge.js";
 import { normalizeSettings } from "../../src/server/settings.js";
@@ -114,6 +115,8 @@ describe("server/gemini-live hybrid engine & DelegationCoordinator", () => {
       geminiApiKey: "AIza-fake-gemini-key",
       geminiLiveVoice: "Puck",
     });
+    expect(settings.geminiLiveModel).toBe("gemini-4-live");
+    expect(settings.geminiLiveThinkingLevel).toBe("MEDIUM");
 
     const orchestrator = new VoiceOrchestrator(bb, async () => settings, {
       geminiWsFactory: (url) => {
@@ -598,5 +601,31 @@ describe("server/gemini-live hybrid engine & DelegationCoordinator", () => {
     await clientSocket.close();
     orchestrator.dispose();
     await harness.lifecycle.dispose();
+  });
+
+  it("includes thinkingConfig.thinkingLevel and NON_BLOCKING tool behavior for gemini-4-live, and omits thinkingConfig for legacy 2.5 flash", () => {
+    const g4 = buildGeminiLiveSetupMessage({
+      model: "gemini-4-live",
+      voice: "Charon",
+      thinkingLevel: "HIGH",
+      systemPrompt: "Be sharp.",
+    });
+    const g4Gen = g4.setup.generationConfig as Record<string, unknown>;
+    expect(g4Gen.thinkingConfig).toEqual({ thinkingLevel: "HIGH" });
+    const g4Tools = g4.setup.tools as Array<{ functionDeclarations: Array<{ behavior?: string }> }>;
+    expect(g4Tools[0]!.functionDeclarations[0]!.behavior).toBe("NON_BLOCKING");
+
+    const legacy = buildGeminiLiveSetupMessage({
+      model: "gemini-2.5-flash-native-audio-preview-12-2025",
+      voice: "Puck",
+      thinkingLevel: "HIGH",
+      systemPrompt: "Be sharp.",
+    });
+    const legacyGen = legacy.setup.generationConfig as Record<string, unknown>;
+    expect(legacyGen.thinkingConfig).toBeUndefined();
+    const legacyTools = legacy.setup.tools as Array<{
+      functionDeclarations: Array<{ behavior?: string }>;
+    }>;
+    expect(legacyTools[0]!.functionDeclarations[0]!.behavior).toBeUndefined();
   });
 });

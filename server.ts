@@ -243,6 +243,7 @@ export default async function plugin(bb: BbPluginApi) {
           apiKey,
           model: input.model ?? settings.geminiLiveModel,
           voice: input.voice ?? settings.geminiLiveVoice,
+          thinkingLevel: input.thinkingLevel ?? settings.geminiLiveThinkingLevel,
         });
         return { ok: true as const, ...res };
       } catch (err) {

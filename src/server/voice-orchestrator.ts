@@ -1007,16 +1007,51 @@ export class VoiceOrchestrator {
     if (session.closed) return;
     const prevEngine = session.effectiveEngine;
     const prevVoice = session.overrides.voiceId;
-    session.overrides = { ...session.overrides, ...overrides };
+    const prevModel = session.overrides.geminiLiveModel;
+    const prevThinking = session.overrides.geminiLiveThinkingLevel;
+
+    if (overrides.selection !== undefined) {
+      const prevProviderId = session.selection?.providerId;
+      const nextSelection = overrides.selection
+        ? { ...(session.selection ?? {}), ...overrides.selection }
+        : null;
+      const nextProviderId = nextSelection?.providerId;
+      // If user explicitly switched BB agent provider mid-session (e.g. Antigravity -> Codex/Claude),
+      // unbind the previous thread when idle so the next turn spawns on the newly chosen agent.
+      if (
+        prevProviderId &&
+        nextProviderId &&
+        prevProviderId !== nextProviderId &&
+        session.threadId &&
+        !session.delegations.hasActive &&
+        !session.activeTurn
+      ) {
+        this.bindThread(session, null);
+      }
+      session.selection = nextSelection;
+    }
+
+    const { selection: _ignoredSelection, ...restOverrides } = overrides;
+    session.overrides = { ...session.overrides, ...restOverrides };
 
     const settings = await this.getSettings();
     const resolved = resolveEffectiveProviders(settings, session.overrides);
+
+    const liveModelChanged = Boolean(
+      overrides.geminiLiveModel && overrides.geminiLiveModel !== prevModel,
+    );
+    const liveThinkingChanged = Boolean(
+      overrides.geminiLiveThinkingLevel && overrides.geminiLiveThinkingLevel !== prevThinking,
+    );
+    const liveVoiceChanged = Boolean(overrides.voiceId && overrides.voiceId !== prevVoice);
 
     const needsReconnectGemini =
       resolved.effectiveEngine === "gemini-live" &&
       (prevEngine !== "gemini-live" ||
         !session.geminiBridge ||
-        (overrides.voiceId && overrides.voiceId !== prevVoice));
+        liveVoiceChanged ||
+        liveModelChanged ||
+        liveThinkingChanged);
 
     if (prevEngine === "gemini-live" && resolved.effectiveEngine !== "gemini-live") {
       this.teardownGeminiBridge(session);
@@ -1024,7 +1059,7 @@ export class VoiceOrchestrator {
 
     if (needsReconnectGemini) {
       session.liveReconnectAttempts = 0;
-      if (overrides.voiceId && overrides.voiceId !== prevVoice) {
+      if (liveVoiceChanged || liveModelChanged || liveThinkingChanged) {
         session.liveResumptionHandle = null;
       }
       await this.configureSessionEngine(session, settings);
@@ -1049,6 +1084,11 @@ export class VoiceOrchestrator {
         session.effectiveTts,
         session.overrides.voiceId,
       ),
+      effectiveGeminiLiveModel:
+        session.overrides.geminiLiveModel?.trim() || settings.geminiLiveModel,
+      effectiveGeminiLiveThinkingLevel:
+        session.overrides.geminiLiveThinkingLevel ?? settings.geminiLiveThinkingLevel,
+      effectiveSelection: session.selection,
       ...(resolved.warnings.length > 0 ? { fallbackNotice: resolved.warnings.join(" ") } : {}),
     });
   }
@@ -1082,6 +1122,11 @@ export class VoiceOrchestrator {
         session.effectiveTts,
         session.overrides.voiceId,
       ),
+      effectiveGeminiLiveModel:
+        session.overrides.geminiLiveModel?.trim() || settings.geminiLiveModel,
+      effectiveGeminiLiveThinkingLevel:
+        session.overrides.geminiLiveThinkingLevel ?? settings.geminiLiveThinkingLevel,
+      effectiveSelection: session.selection,
       ...(resolved.warnings.length > 0 ? { fallbackNotice: resolved.warnings.join(" ") } : {}),
     });
     this.setState(session, "listening");
@@ -1097,6 +1142,9 @@ export class VoiceOrchestrator {
 
     const apiKey = getEffectiveGeminiApiKey(settings);
     const voice = session.overrides.voiceId?.trim() || settings.geminiLiveVoice || "Puck";
+    const liveModel = session.overrides.geminiLiveModel?.trim() || settings.geminiLiveModel;
+    const liveThinkingLevel =
+      session.overrides.geminiLiveThinkingLevel ?? settings.geminiLiveThinkingLevel;
     const usedResumptionHandle = session.liveResumptionHandle ?? undefined;
 
     // Grab brief recent thread context so Gemini Live already knows what the thread is about
@@ -1148,8 +1196,9 @@ export class VoiceOrchestrator {
     const bridge = new GeminiLiveBridge(
       {
         apiKey,
-        model: settings.geminiLiveModel,
+        model: liveModel,
         voice,
+        thinkingLevel: liveThinkingLevel,
         systemPrompt: settings.voiceSystemPrompt,
         threadContextSummary,
         resumptionHandle: usedResumptionHandle,
@@ -1169,6 +1218,9 @@ export class VoiceOrchestrator {
             effectiveStt: session.effectiveStt,
             effectiveTts: session.effectiveTts,
             activeVoice: voice,
+            effectiveGeminiLiveModel: liveModel,
+            effectiveGeminiLiveThinkingLevel: liveThinkingLevel,
+            effectiveSelection: session.selection,
             ...(warnings.length > 0 ? { fallbackNotice: warnings.join(" ") } : {}),
           });
           this.setState(session, "listening");

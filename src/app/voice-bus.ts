@@ -1,10 +1,16 @@
 import { useSyncExternalStore } from "react";
 import type { VoiceScope, VoiceSelection } from "../shared/protocol.js";
 
+export interface VoiceLaunchHint {
+  threadId?: string | null;
+  projectId?: string | null;
+}
+
 export interface VoiceLaunchRequest {
   launchId: number;
-  scope: VoiceScope;
+  scope: VoiceScope | null;
   selection: VoiceSelection;
+  hint?: VoiceLaunchHint;
 }
 
 export interface VoiceBusSnapshot {
@@ -30,6 +36,24 @@ export const voiceBus = {
         launchId: nextLaunchId++,
         scope: params.scope,
         selection: params.selection ?? null,
+      },
+    };
+    emit();
+  },
+
+  /**
+   * Opens Voice Buddy from an app-wide surface (sidebar footer or global command)
+   * without an explicit composer handle; VoiceOverlay resolves the active thread,
+   * project, and composer model/provider selection dynamically via SDK hooks.
+   */
+  openAuto(hint?: VoiceLaunchHint): void {
+    currentSnapshot = {
+      open: true,
+      request: {
+        launchId: nextLaunchId++,
+        scope: null,
+        selection: null,
+        hint,
       },
     };
     emit();
