@@ -110,19 +110,15 @@ const THINKING_LEVEL_META: Record<
   GeminiLiveThinkingLevel,
   { short: string; label: string; hint: string }
 > = {
-  MINIMAL: { short: "Off", label: "Off", hint: "Fastest (~0.4s), minimal reasoning" },
-  LOW: { short: "Low", label: "Low", hint: "Light reasoning, low latency" },
-  MEDIUM: { short: "Med", label: "Med", hint: "Balanced depth & speed (recommended)" },
-  HIGH: { short: "High", label: "High", hint: "Deepest reasoning for complex topics" },
+  MINIMAL: { short: "Fast", label: "Fast", hint: "Recommended — reliable BB tool calls & bridges" },
+  LOW: { short: "Low", label: "Low", hint: "Light reasoning (may skip BB tools in preview)" },
+  MEDIUM: { short: "Med", label: "Med", hint: "Deeper live talk (may skip BB tools in preview)" },
+  HIGH: { short: "High", label: "High", hint: "Deepest live talk (may skip BB tools in preview)" },
 };
 
 function liveModelSupportsThinking(model: string): boolean {
   const lower = model.trim().toLowerCase();
-  return (
-    lower.includes("gemini-4") ||
-    lower.includes("gemini-3.8") ||
-    lower.includes("extended-thinking")
-  );
+  return lower.includes("gemini-4") || lower.includes("extended-thinking");
 }
 
 function shortLiveModelLabel(model: string): string {
@@ -322,7 +318,7 @@ function VoiceOverlaySession({
   const [effectiveTts, setEffectiveTts] = useState<TtsProviderId>("browser");
   const [effectiveLiveModel, setEffectiveLiveModel] = useState<string>("gemini-4-live");
   const [effectiveLiveThinking, setEffectiveLiveThinking] =
-    useState<GeminiLiveThinkingLevel>("MEDIUM");
+    useState<GeminiLiveThinkingLevel>("MINIMAL");
   const [activeVoice, setActiveVoice] = useState<string>("browser");
   const [cloudVoices, setCloudVoices] = useState<VoiceInfo[]>([]);
   const [inputMode, setInputMode] = useState<VoiceInputMode>("hands-free");

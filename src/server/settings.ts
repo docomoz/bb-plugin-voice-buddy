@@ -29,7 +29,7 @@ export const DEFAULT_VOICE_SYSTEM_PROMPT =
   "A live voice conversation is active. Respond as a sharp, senior-level partner in the user's language: give concrete, substantive, insightful answers with zero filler, fluff, or generic disclaimers. Keep spoken phrasing crisp and natural without reading raw markdown tables, URLs, or ASCII diagrams aloud; when writing code, briefly explain the key idea aloud and put code in a fenced ``` block.";
 
 export const DEFAULT_GEMINI_LIVE_MODEL = "gemini-4-live";
-export const DEFAULT_GEMINI_LIVE_THINKING_LEVEL: GeminiLiveThinkingLevel = "MEDIUM";
+export const DEFAULT_GEMINI_LIVE_THINKING_LEVEL: GeminiLiveThinkingLevel = "MINIMAL";
 
 export const GEMINI_LIVE_MODEL_CATALOG: ReadonlyArray<{
   id: string;
@@ -49,8 +49,8 @@ export const GEMINI_LIVE_MODEL_CATALOG: ReadonlyArray<{
     id: "gemini-3.8-live",
     label: "Gemini 3.8 Live",
     shortLabel: "Gemini 3.8 Live",
-    note: "Fast real-time native audio",
-    supportsThinking: true,
+    note: "Fast real-time native audio + BB tools",
+    supportsThinking: false,
   },
   {
     id: "gemini-3.8-live-extended-thinking",

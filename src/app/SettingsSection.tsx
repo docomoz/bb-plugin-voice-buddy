@@ -65,7 +65,7 @@ const THINKING_LEVEL_OPTIONS: ReadonlyArray<{
   id: GeminiLiveThinkingLevel;
   label: string;
 }> = [
-  { id: "MINIMAL", label: "Off" },
+  { id: "MINIMAL", label: "Fast + Tools" },
   { id: "LOW", label: "Low" },
   { id: "MEDIUM", label: "Medium" },
   { id: "HIGH", label: "High" },

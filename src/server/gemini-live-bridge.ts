@@ -5,9 +5,15 @@ export const GEMINI_LIVE_WS_URL =
 
 export function modelSupportsThinkingLevel(model: string): boolean {
   const lower = model.trim().toLowerCase();
+  return lower.includes("gemini-4") || lower.includes("extended-thinking");
+}
+
+export function modelRequiresNonBlockingTools(model: string): boolean {
+  const lower = model.trim().toLowerCase();
   return (
     lower.includes("gemini-4") ||
     lower.includes("gemini-3.8") ||
+    lower.includes("gemini-3.1") ||
     lower.includes("extended-thinking")
   );
 }
@@ -111,6 +117,7 @@ export function buildGeminiLiveSetupMessage(opts: {
 }) {
   const useThinking =
     Boolean(opts.thinkingLevel) && modelSupportsThinkingLevel(opts.model);
+  const useNonBlockingTools = modelRequiresNonBlockingTools(opts.model);
 
   const generationConfig: Record<string, unknown> = {
     responseModalities: ["AUDIO"],
@@ -162,7 +169,7 @@ export function buildGeminiLiveSetupMessage(opts: {
   }
 
   if (opts.includeTools !== false) {
-    const behaviorField = useThinking ? { behavior: "NON_BLOCKING" } : {};
+    const behaviorField = useNonBlockingTools ? { behavior: "NON_BLOCKING" } : {};
     setup.tools = [
       {
         functionDeclarations: [
@@ -591,8 +598,7 @@ export class GeminiLiveBridge {
       return;
     }
 
-    const usesNonBlocking =
-      Boolean(this.opts.thinkingLevel) && modelSupportsThinkingLevel(this.opts.model);
+    const usesNonBlocking = modelRequiresNonBlockingTools(this.opts.model);
     const scheduling =
       usesNonBlocking
         ? output.status === "already_running"

@@ -117,7 +117,7 @@ describe("server/gemini-live hybrid engine & DelegationCoordinator", () => {
       geminiLiveVoice: "Puck",
     });
     expect(settings.geminiLiveModel).toBe("gemini-4-live");
-    expect(settings.geminiLiveThinkingLevel).toBe("MEDIUM");
+    expect(settings.geminiLiveThinkingLevel).toBe("MINIMAL");
 
     const orchestrator = new VoiceOrchestrator(bb, async () => settings, {
       geminiWsFactory: (url) => {
@@ -615,6 +615,19 @@ describe("server/gemini-live hybrid engine & DelegationCoordinator", () => {
     expect(g4Gen.thinkingConfig).toEqual({ thinkingLevel: "HIGH" });
     const g4Tools = g4.setup.tools as Array<{ functionDeclarations: Array<{ behavior?: string }> }>;
     expect(g4Tools[0]!.functionDeclarations[0]!.behavior).toBe("NON_BLOCKING");
+
+    const g38 = buildGeminiLiveSetupMessage({
+      model: "gemini-3.8-live",
+      voice: "Charon",
+      thinkingLevel: "MEDIUM",
+      systemPrompt: "Be sharp.",
+    });
+    const g38Gen = g38.setup.generationConfig as Record<string, unknown>;
+    expect(g38Gen.thinkingConfig).toBeUndefined();
+    const g38Tools = g38.setup.tools as Array<{
+      functionDeclarations: Array<{ behavior?: string }>;
+    }>;
+    expect(g38Tools[0]!.functionDeclarations[0]!.behavior).toBe("NON_BLOCKING");
 
     const legacy = buildGeminiLiveSetupMessage({
       model: "gemini-2.5-flash-native-audio-preview-12-2025",
