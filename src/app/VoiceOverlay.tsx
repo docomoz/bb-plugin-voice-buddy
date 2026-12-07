@@ -387,6 +387,32 @@ function VoiceOverlaySession({
         setEffectiveTts(res.effectiveTts);
         setEffectiveLiveModel(res.voices.geminiLiveModel);
         setEffectiveLiveThinking(res.voices.geminiLiveThinkingLevel);
+        if (
+          initialScope.kind === "new-thread" &&
+          (res.defaultAgent.providerId || res.defaultAgent.model || res.defaultAgent.reasoningLevel)
+        ) {
+          setActiveSelection((prev) => {
+            const providerChanged = Boolean(
+              res.defaultAgent.providerId &&
+                prev?.providerId &&
+                prev.providerId !== res.defaultAgent.providerId,
+            );
+            return {
+              ...(prev ?? {}),
+              ...(res.defaultAgent.providerId ? { providerId: res.defaultAgent.providerId } : {}),
+              ...(res.defaultAgent.model
+                ? { model: res.defaultAgent.model }
+                : providerChanged
+                  ? { model: undefined }
+                  : {}),
+              ...(res.defaultAgent.reasoningLevel
+                ? { reasoningLevel: res.defaultAgent.reasoningLevel }
+                : providerChanged
+                  ? { reasoningLevel: undefined }
+                  : {}),
+            };
+          });
+        }
         setInputMode(res.inputMode);
         setBargeInEnabled(res.bargeInEnabled);
         bargeInRef.current = res.bargeInEnabled;
@@ -1019,6 +1045,13 @@ function VoiceOverlaySession({
       } else {
         toast.info(`BB Agent: ${label}`);
       }
+      void rpc
+        .call("updatePreferences", {
+          defaultAgentProviderId: patch.selection?.providerId ?? "",
+          defaultAgentModel: patch.selection?.model ?? "",
+          defaultAgentReasoningLevel: patch.selection?.reasoningLevel ?? "",
+        })
+        .catch(() => {});
     }
     wsRef.current?.sendJson({
       type: "session.update",

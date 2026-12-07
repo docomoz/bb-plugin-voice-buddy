@@ -51,8 +51,13 @@ import { SpeechStreamChunker, resolveSpokenLanguage } from "./speech-text.js";
 const MIN_UTTERANCE_MS = 120;
 const TTS_PREFETCH_CONCURRENCY = 2;
 
-export const FAST_DELEGATION_WINDOW_MS = 3_500;
+export const FAST_DELEGATION_WINDOW_MS = 900;
 export const MAX_BACKGROUND_LIFETIME_MS = 300_000;
+export const PROGRESS_BRIDGE_INITIAL_DELAY_MS = 4_500;
+export const PROGRESS_BRIDGE_MIN_INTERVAL_MS = 9_000;
+export const PROGRESS_BRIDGE_FALLBACK_MS = 7_500;
+const PROGRESS_BRIDGE_USER_QUIET_MS = 2_000;
+const MAX_PROGRESS_BRIDGES_PER_TASK = 3;
 const DUPLICATE_ACTIVE_WINDOW_MS = 60_000;
 const DUPLICATE_RECENT_COMPLETED_WINDOW_MS = 8_000;
 const DUPLICATE_JACCARD_THRESHOLD = 0.72;
@@ -62,6 +67,55 @@ const LIVE_SPEECH_RMS_THRESHOLD = 0.025;
 const MAX_GEMINI_LIVE_ROLLOVERS = 2;
 const GEMINI_STABLE_UPTIME_MS = 60_000;
 const GEMINI_GO_AWAY_FORCE_ROLLOVER_MS = 15_000;
+
+export function resolveInitialVoiceSelection(
+  scope: VoiceScope,
+  incoming: VoiceSelection,
+  settings: Pick<
+    ResolvedVoiceSettings,
+    "defaultAgentProviderId" | "defaultAgentModel" | "defaultAgentReasoningLevel"
+  >,
+): VoiceSelection {
+  const defaultProvider = settings.defaultAgentProviderId.trim();
+  const defaultModel = settings.defaultAgentModel.trim();
+  const defaultReasoning = settings.defaultAgentReasoningLevel.trim();
+  const hasDefaults = Boolean(defaultProvider || defaultModel || defaultReasoning);
+  if (!hasDefaults) {
+    return incoming ?? null;
+  }
+
+  const base = incoming ? { ...incoming } : {};
+
+  if (scope.kind === "new-thread") {
+    const providerChanged = Boolean(
+      defaultProvider && base.providerId && base.providerId !== defaultProvider,
+    );
+    const nextProviderId = defaultProvider || base.providerId;
+    const nextModel = defaultModel || (providerChanged ? undefined : base.model);
+    const nextReasoning = defaultReasoning || (providerChanged ? undefined : base.reasoningLevel);
+    return {
+      ...base,
+      ...(nextProviderId ? { providerId: nextProviderId } : {}),
+      ...(nextModel ? { model: nextModel } : { model: undefined }),
+      ...(nextReasoning ? { reasoningLevel: nextReasoning } : { reasoningLevel: undefined }),
+    };
+  }
+
+  // Existing thread: preserve thread's provider/model; only fill missing fields from saved defaults
+  const sameOrUnsetProvider =
+    !defaultProvider || !base.providerId || base.providerId === defaultProvider;
+  const nextProviderId = base.providerId || defaultProvider || undefined;
+  const nextModel = base.model || (sameOrUnsetProvider ? defaultModel || undefined : undefined);
+  const nextReasoning =
+    base.reasoningLevel || (sameOrUnsetProvider ? defaultReasoning || undefined : undefined);
+
+  return {
+    ...base,
+    ...(nextProviderId ? { providerId: nextProviderId } : {}),
+    ...(nextModel ? { model: nextModel } : {}),
+    ...(nextReasoning ? { reasoningLevel: nextReasoning } : {}),
+  };
+}
 
 export function buildVoiceInput(voicePrompt: string, transcript: string): ThreadSendInput {
   const blocks: ThreadSendInput = [];
@@ -173,7 +227,11 @@ export interface DelegationTask {
   status: "in_flight" | "queued" | "completed" | "failed" | "cancelled";
   promotedToBackground: boolean;
   latestToolLabel: string;
+  lastBridgeAt: number;
+  bridgeCount: number;
+  lastBridgedLabel: string;
   fastTimer: ReturnType<typeof setTimeout> | null;
+  bridgeTimer: ReturnType<typeof setTimeout> | null;
   lifetimeTimer: ReturnType<typeof setTimeout> | null;
   resolveFast: ((response: Record<string, unknown>) => void) | null;
   completedAt?: number;
@@ -245,7 +303,11 @@ export class DelegationCoordinator {
       status: isQueued ? "queued" : "in_flight",
       promotedToBackground: false,
       latestToolLabel: isQueued ? "Queued behind active task" : "Starting BB agent…",
+      lastBridgeAt: 0,
+      bridgeCount: 0,
+      lastBridgedLabel: "",
       fastTimer: null,
+      bridgeTimer: null,
       lifetimeTimer: null,
       resolveFast: null,
     };
@@ -388,6 +450,10 @@ export class DelegationCoordinator {
     if (task.fastTimer) {
       clearTimeout(task.fastTimer);
       task.fastTimer = null;
+    }
+    if (task.bridgeTimer) {
+      clearTimeout(task.bridgeTimer);
+      task.bridgeTimer = null;
     }
     if (task.lifetimeTimer) {
       clearTimeout(task.lifetimeTimer);
@@ -532,6 +598,9 @@ export interface VoiceOrchestratorOptions {
   maxBackgroundLifetimeMs?: number;
   geminiSetupTimeoutMs?: number;
   announcementFallbackMs?: number;
+  progressBridgeInitialDelayMs?: number;
+  progressBridgeMinIntervalMs?: number;
+  progressBridgeFallbackMs?: number;
 }
 
 export class VoiceOrchestrator {
@@ -542,6 +611,9 @@ export class VoiceOrchestrator {
   private readonly maxBackgroundLifetimeMs: number;
   private readonly geminiSetupTimeoutMs: number;
   private readonly announcementFallbackMs: number;
+  private readonly progressBridgeInitialDelayMs: number;
+  private readonly progressBridgeMinIntervalMs: number;
+  private readonly progressBridgeFallbackMs: number;
   private readonly sessions = new Map<string, VoiceSession>();
   private readonly threadSessionCounts = new Map<string, number>();
   private disposed = false;
@@ -558,6 +630,12 @@ export class VoiceOrchestrator {
     this.maxBackgroundLifetimeMs = opts?.maxBackgroundLifetimeMs ?? MAX_BACKGROUND_LIFETIME_MS;
     this.geminiSetupTimeoutMs = opts?.geminiSetupTimeoutMs ?? DEFAULT_GEMINI_SETUP_TIMEOUT_MS;
     this.announcementFallbackMs = opts?.announcementFallbackMs ?? ANNOUNCEMENT_FALLBACK_MS;
+    this.progressBridgeInitialDelayMs =
+      opts?.progressBridgeInitialDelayMs ?? PROGRESS_BRIDGE_INITIAL_DELAY_MS;
+    this.progressBridgeMinIntervalMs =
+      opts?.progressBridgeMinIntervalMs ?? PROGRESS_BRIDGE_MIN_INTERVAL_MS;
+    this.progressBridgeFallbackMs =
+      opts?.progressBridgeFallbackMs ?? PROGRESS_BRIDGE_FALLBACK_MS;
   }
 
   isThreadVoiceActive(threadId: string): boolean {
@@ -822,6 +900,87 @@ export class VoiceOrchestrator {
     });
   }
 
+  private handleDelegationToolLabelUpdated(
+    session: VoiceSession,
+    snap: DelegationStatusSnapshot,
+  ): void {
+    this.sendJson(session, { type: "delegation.status", ...snap });
+    const active = session.delegations.activeTask;
+    if (!active || !snap.toolLabel) return;
+    if (
+      snap.toolLabel === "Starting BB agent…" ||
+      snap.toolLabel === "Queued behind active task"
+    ) {
+      return;
+    }
+    this.maybeEmitProgressBridge(session, active, snap.toolLabel, false);
+  }
+
+  private scheduleFallbackProgressBridge(session: VoiceSession, task: DelegationTask): void {
+    if (task.bridgeTimer || this.progressBridgeFallbackMs <= 0) return;
+    task.bridgeTimer = setTimeout(() => {
+      task.bridgeTimer = null;
+      if (task.bridgeCount > 0) return;
+      const label =
+        task.latestToolLabel &&
+        task.latestToolLabel !== "Starting BB agent…" &&
+        task.latestToolLabel !== "Queued behind active task"
+          ? task.latestToolLabel
+          : "Still working on the request";
+      this.maybeEmitProgressBridge(session, task, label, true);
+    }, this.progressBridgeFallbackMs);
+  }
+
+  private maybeEmitProgressBridge(
+    session: VoiceSession,
+    task: DelegationTask,
+    activityLabel: string,
+    isFallback: boolean,
+  ): boolean {
+    if (
+      session.closed ||
+      session.effectiveEngine !== "gemini-live" ||
+      !session.geminiBridge?.isReady
+    ) {
+      return false;
+    }
+    if (
+      !task.promotedToBackground ||
+      task.status !== "in_flight" ||
+      session.delegations.activeTask?.taskId !== task.taskId
+    ) {
+      return false;
+    }
+    if (task.bridgeCount >= MAX_PROGRESS_BRIDGES_PER_TASK) return false;
+    if (session.liveSpeaking || session.pendingLiveAnnouncements.length > 0) return false;
+
+    const now = Date.now();
+    if (session.lastClientSpeechAt > 0 && now - session.lastClientSpeechAt < PROGRESS_BRIDGE_USER_QUIET_MS) {
+      return false;
+    }
+    if (!isFallback && now - task.startedAt < this.progressBridgeInitialDelayMs) {
+      return false;
+    }
+    if (task.lastBridgeAt > 0 && now - task.lastBridgeAt < this.progressBridgeMinIntervalMs) {
+      return false;
+    }
+    if (!isFallback && activityLabel === task.lastBridgedLabel) {
+      return false;
+    }
+
+    if (task.bridgeTimer) {
+      clearTimeout(task.bridgeTimer);
+      task.bridgeTimer = null;
+    }
+
+    task.bridgeCount += 1;
+    task.lastBridgeAt = now;
+    task.lastBridgedLabel = activityLabel;
+    const elapsedSeconds = Math.max(1, Math.round((now - task.startedAt) / 1000));
+    session.geminiBridge.injectBackgroundProgressBridge(activityLabel, elapsedSeconds);
+    return true;
+  }
+
   private async resolveDelegationResult(
     session: VoiceSession,
     task: DelegationTask,
@@ -983,7 +1142,6 @@ export class VoiceOrchestrator {
     if (session.closed) return;
 
     session.scope = msg.scope;
-    session.selection = msg.selection ?? null;
     session.overrides = { ...(msg.overrides ?? {}) };
     session.clientLocale = msg.clientLocale;
     session.liveReconnectAttempts = 0;
@@ -997,6 +1155,7 @@ export class VoiceOrchestrator {
     this.bindThread(session, boundThreadId);
 
     const settings = await this.getSettings();
+    session.selection = resolveInitialVoiceSelection(msg.scope, msg.selection ?? null, settings);
     await this.configureSessionEngine(session, settings);
   }
 
@@ -1587,7 +1746,7 @@ export class VoiceOrchestrator {
             this.bb,
             session.threadId,
             (snap) => {
-              this.sendJson(session, { type: "delegation.status", ...snap });
+              this.handleDelegationToolLabelUpdated(session, snap);
             },
             initialSeq,
           );
@@ -1642,7 +1801,7 @@ export class VoiceOrchestrator {
             this.bb,
             created.id,
             (snap) => {
-              this.sendJson(session, { type: "delegation.status", ...snap });
+              this.handleDelegationToolLabelUpdated(session, snap);
             },
             0,
           );
@@ -1654,7 +1813,7 @@ export class VoiceOrchestrator {
           taskId: task.taskId,
           threadId: session.threadId,
           message:
-            "BB agent is actively working on this request (typically 15–60s). Briefly tell the user you started it and keep the conversation open—answer any unrelated questions directly. Do NOT call ask_bb_agent again for this same request; you will receive an automatic [Background BB agent notification] as soon as it finishes.",
+            "BB agent is actively working on this request in the background. If you haven't already acknowledged starting it, immediately speak a warm, brief 1-sentence conversational bridge in the user's language (e.g. \"Да, сейчас посмотрю…\" / \"Sure, checking that now…\") so there is zero silence. You can keep talking live while waiting. Do NOT call ask_bb_agent again for this same request; you will receive progress cues and an automatic [Background BB agent notification] when finished.",
         });
 
         // If task already finished during threads.send / threads.spawn, return completed immediately
@@ -1665,10 +1824,11 @@ export class VoiceOrchestrator {
         if (!waitForResult || task.status === "queued") {
           task.promotedToBackground = true;
           task.resolveFast = null;
+          this.scheduleFallbackProgressBridge(session, task);
           return buildBackgroundResponse();
         }
 
-        // Wait up to FAST_DELEGATION_WINDOW_MS (3.5s) then auto-promote to background
+        // Wait briefly (FAST_DELEGATION_WINDOW_MS ~0.9s) then auto-promote to background
         task.fastTimer = setTimeout(() => {
           task.fastTimer = null;
           if (!task.resolveFast) return;
@@ -1676,6 +1836,7 @@ export class VoiceOrchestrator {
           const resolve = task.resolveFast;
           task.resolveFast = null;
           this.emitDelegationStatus(session);
+          this.scheduleFallbackProgressBridge(session, task);
           resolve(buildBackgroundResponse());
         }, this.fastDelegationWindowMs);
 

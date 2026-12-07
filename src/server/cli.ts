@@ -55,6 +55,13 @@ function coercePreferenceValue(key: string, rawValue: string): unknown {
   if (key === "geminiLiveThinkingLevel") {
     return rawValue.trim().toUpperCase();
   }
+  if (
+    key === "defaultAgentProviderId" ||
+    key === "defaultAgentModel" ||
+    key === "defaultAgentReasoningLevel"
+  ) {
+    return rawValue.trim();
+  }
   return rawValue;
 }
 
@@ -115,10 +122,24 @@ export function createVoiceBuddyCli({
             };
           }
 
+          const defaultAgentSummary =
+            config.defaultAgent.providerId ||
+            config.defaultAgent.model ||
+            config.defaultAgent.reasoningLevel
+              ? [
+                  config.defaultAgent.providerId || "auto-provider",
+                  config.defaultAgent.model || "default-model",
+                  ...(config.defaultAgent.reasoningLevel
+                    ? [`reasoning=${config.defaultAgent.reasoningLevel}`]
+                    : []),
+                ].join(" / ")
+              : "auto (inherit from BB)";
+
           const lines: string[] = [
             `BB Voice Buddy (${bb.pluginId})`,
             `  Preset: ${config.voicePreset} | Engine: ${config.voiceEngine} -> effective: ${config.effectiveEngine}`,
             `  Gemini Live: ${config.providersReady.geminiLive ? "ready" : "missing key"} (model=${config.voices.geminiLiveModel}, thinking=${config.voices.geminiLiveThinkingLevel}, voice=${config.voices.geminiLive})`,
+            `  Default BB Agent: ${defaultAgentSummary}`,
             `  Cascade STT: ${config.sttProvider} -> effective: ${config.effectiveStt}`,
             `  Cascade TTS: ${config.ttsProvider} -> effective: ${config.effectiveTts}`,
             `  Language: ${config.language} | Input: ${config.inputMode} | Barge-in: ${config.bargeInEnabled ? "on" : "off"}`,

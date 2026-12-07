@@ -10,6 +10,7 @@ import {
   VoiceOrchestrator,
   computeTaskJaccard,
   isDuplicateDelegation,
+  resolveInitialVoiceSelection,
 } from "../../src/server/voice-orchestrator.js";
 import {
   decodeServerAudioFrame,
@@ -667,5 +668,241 @@ describe("server/gemini-live hybrid engine & DelegationCoordinator", () => {
     expect(frame.realtimeInput?.audio?.data).toBe(Buffer.from([1, 2, 3, 4]).toString("base64"));
     expect(frame.realtimeInput?.mediaChunks).toBeUndefined();
     bridge.close();
+  });
+
+  it("emits throttled conversational progress bridges during long background delegations and respects speaking/cap guards", async () => {
+    let upstream: FakeUpstreamWebSocket | null = null;
+    let subscribeCb: ((ev: { changes: string[]; metadata?: Record<string, unknown> }) => void) | null = null;
+    const threadEvents: Array<Record<string, unknown>> = [];
+
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "voice-buddy",
+      sdk: {
+        threads: {
+          send: async () => ({ delivery: "started" }),
+          stop: async () => ({ ok: true }),
+          output: async () => ({ output: "" }),
+          get: async () => makeThreadResponse({ id: "th_bridge_1", status: "running" }),
+          events: {
+            list: async ({ afterSeq }: { afterSeq?: string }) => {
+              const minSeq = Number(afterSeq ?? "0");
+              return threadEvents.filter((e) => (e.seq as number) > minSeq);
+            },
+          },
+        },
+        subscribe: ({ callback }: { callback: typeof subscribeCb }) => {
+          subscribeCb = callback;
+          return () => {
+            subscribeCb = null;
+          };
+        },
+      },
+    });
+
+    const settings = normalizeSettings({
+      voiceEngine: "gemini-live",
+      geminiApiKey: "AIza-fake-key",
+      geminiLiveModel: "gemini-4-live",
+      geminiLiveThinkingLevel: "MEDIUM",
+    });
+
+    const orchestrator = new VoiceOrchestrator(bb, async () => settings, {
+      geminiWsFactory: (url) => {
+        upstream = new FakeUpstreamWebSocket(url);
+        return upstream;
+      },
+      fastDelegationWindowMs: 25,
+      progressBridgeInitialDelayMs: 35,
+      progressBridgeMinIntervalMs: 55,
+      progressBridgeFallbackMs: 5_000,
+    });
+
+    bb.http.experimental_websocket("/ws", () => orchestrator.createWebSocketHandlers(), {
+      auth: "local",
+    });
+
+    const clientSocket = await harness.behavior.experimental_openWebSocket("/ws");
+    await clientSocket.receive(
+      JSON.stringify({
+        type: "session.start",
+        scope: { kind: "thread", threadId: "th_bridge_1" },
+      }),
+    );
+    await flush();
+    upstream!.triggerOpen();
+    upstream!.triggerServerJson({ setupComplete: {} });
+    await flush();
+
+    // Start background delegation
+    upstream!.triggerServerJson({
+      toolCall: {
+        functionCalls: [
+          {
+            id: "call_web_1",
+            name: "ask_bb_agent",
+            args: { task: "Search the web for latest Node.js LTS" },
+          },
+        ],
+      },
+    });
+    await new Promise((r) => setTimeout(r, 55));
+
+    // Verify NON_BLOCKING toolResponse carries scheduling: "WHEN_IDLE"
+    const bgResp = upstream!.sent.find((s) => s.includes("call_web_1"));
+    expect(bgResp).toBeDefined();
+    expect(bgResp).toContain('"scheduling":"WHEN_IDLE"');
+
+    // Emit live tool activity after initial delay -> triggers first progress bridge!
+    threadEvents.push({
+      id: "e1",
+      scope: "thread",
+      threadId: "th_bridge_1",
+      seq: 1,
+      createdAt: Date.now(),
+      type: "item/started",
+      data: { item: { type: "webSearch" } },
+    });
+    subscribeCb?.({ changes: ["events-appended"] });
+    await flush();
+
+    const isProgressBridgeMsg = (s: string) =>
+      s.includes("clientContent") && s.includes("Background BB agent progress");
+
+    const bridgesAfter1 = upstream!.sent.filter(isProgressBridgeMsg);
+    expect(bridgesAfter1).toHaveLength(1);
+    expect(bridgesAfter1[0]).toContain("Searching the web");
+
+    // Emit another tool immediately inside cooldown -> throttled (no spam)
+    threadEvents.push({
+      id: "e2",
+      scope: "thread",
+      threadId: "th_bridge_1",
+      seq: 2,
+      createdAt: Date.now(),
+      type: "item/started",
+      data: { item: { type: "webFetch" } },
+    });
+    subscribeCb?.({ changes: ["events-appended"] });
+    await flush();
+
+    expect(upstream!.sent.filter(isProgressBridgeMsg)).toHaveLength(1);
+
+    // Wait past cooldown, then simulate Gemini currently speaking -> must NOT interrupt!
+    await new Promise((r) => setTimeout(r, 65));
+    upstream!.triggerServerJson({
+      serverContent: {
+        modelTurn: {
+          parts: [
+            {
+              inlineData: {
+                mimeType: "audio/pcm;rate=24000",
+                data: Buffer.from(new Uint8Array([1, 2, 3, 4])).toString("base64"),
+              },
+            },
+          ],
+        },
+      },
+    });
+    await flush();
+    threadEvents.push({
+      id: "e3",
+      scope: "thread",
+      threadId: "th_bridge_1",
+      seq: 3,
+      createdAt: Date.now(),
+      type: "item/started",
+      data: { item: { type: "fileChange" } },
+    });
+    subscribeCb?.({ changes: ["events-appended"] });
+    await flush();
+
+    expect(upstream!.sent.filter(isProgressBridgeMsg)).toHaveLength(1);
+
+    // Finish Gemini speech, then emit new tool -> second progress bridge fires
+    upstream!.triggerServerJson({ serverContent: { turnComplete: true } });
+    await flush();
+    threadEvents.push({
+      id: "e4",
+      scope: "thread",
+      threadId: "th_bridge_1",
+      seq: 4,
+      createdAt: Date.now(),
+      type: "item/started",
+      data: { item: { type: "commandExecution", command: "npm test" } },
+    });
+    subscribeCb?.({ changes: ["events-appended"] });
+    await flush();
+
+    const bridgesAfter2 = upstream!.sent.filter(isProgressBridgeMsg);
+    expect(bridgesAfter2).toHaveLength(2);
+    expect(bridgesAfter2[1]).toContain("Command: npm test");
+
+    await clientSocket.close();
+    orchestrator.dispose();
+    await harness.lifecycle.dispose();
+  });
+
+  it("applies per-instance default BB Agent settings on new-thread sessions while preserving existing thread providers", async () => {
+    const ilyaSettings = normalizeSettings({
+      voiceEngine: "cascade",
+      defaultAgentProviderId: "codex",
+      defaultAgentModel: "gpt-5.4",
+      defaultAgentReasoningLevel: "high",
+    });
+
+    // 1. New voice thread opened from Sidebar Footer (composer defaulted to kimi) -> uses saved Codex + high!
+    const newThreadSel = resolveInitialVoiceSelection(
+      { kind: "new-thread", projectId: "proj_1" },
+      { projectId: "proj_1", providerId: "kimi", model: "kimi-k2", reasoningLevel: "medium" },
+      ilyaSettings,
+    );
+    expect(newThreadSel).toMatchObject({
+      projectId: "proj_1",
+      providerId: "codex",
+      model: "gpt-5.4",
+      reasoningLevel: "high",
+    });
+
+    // 2. Existing thread already running Kimi -> preserves Kimi instead of overriding
+    const existingThreadSel = resolveInitialVoiceSelection(
+      { kind: "thread", threadId: "th_kimi_1" },
+      { providerId: "kimi", model: "kimi-k2", reasoningLevel: "low" },
+      ilyaSettings,
+    );
+    expect(existingThreadSel).toMatchObject({
+      providerId: "kimi",
+      model: "kimi-k2",
+      reasoningLevel: "low",
+    });
+
+    // 3. Orchestrator session.ready echoes resolved defaultAgent selection to the overlay
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "voice-buddy",
+    });
+    const orchestrator = new VoiceOrchestrator(bb, async () => ilyaSettings);
+    bb.http.experimental_websocket("/ws", () => orchestrator.createWebSocketHandlers(), {
+      auth: "local",
+    });
+    const clientSocket = await harness.behavior.experimental_openWebSocket("/ws");
+    await clientSocket.receive(
+      JSON.stringify({
+        type: "session.start",
+        scope: { kind: "new-thread", projectId: "proj_1" },
+        selection: { projectId: "proj_1" },
+      }),
+    );
+    await flush();
+
+    const readyMsg = parseJsonMsgs(clientSocket.sent).find((m) => m.type === "session.ready");
+    expect(readyMsg?.type === "session.ready" && readyMsg.effectiveSelection).toMatchObject({
+      projectId: "proj_1",
+      providerId: "codex",
+      model: "gpt-5.4",
+      reasoningLevel: "high",
+    });
+
+    await clientSocket.close();
+    orchestrator.dispose();
+    await harness.lifecycle.dispose();
   });
 });

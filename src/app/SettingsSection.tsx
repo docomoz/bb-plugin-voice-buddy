@@ -1,5 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { UrlLink, useRpc } from "@get-bb/plugin-sdk/app";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  UrlLink,
+  experimental_ProviderModelPicker as ProviderModelPicker,
+  experimental_useProviders as useProviders,
+  useRpc,
+  type ExperimentalProviderModelPickerValue,
+} from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -186,6 +192,7 @@ function getNeededCloudProviders(status: ConfigStatusOutput, tab: CascadeSelecti
 
 export function SettingsSection() {
   const rpc = useRpc<VoiceBuddyRpcContract>();
+  const providersState = useProviders();
 
   const [status, setStatus] = useState<ConfigStatusOutput | null>(null);
   const [loading, setLoading] = useState(true);
@@ -485,6 +492,31 @@ export function SettingsSection() {
       setSavingPrefs(false);
     }
   };
+
+  const fallbackProvider = useMemo(
+    () =>
+      providersState.providers.find((p) => p.available) ?? providersState.providers[0] ?? null,
+    [providersState.providers],
+  );
+
+  const hasCustomDefaultAgent = Boolean(
+    status &&
+      (status.defaultAgent.providerId ||
+        status.defaultAgent.model ||
+        status.defaultAgent.reasoningLevel),
+  );
+
+  const defaultAgentPickerValue = useMemo<ExperimentalProviderModelPickerValue | null>(() => {
+    if (!status) return null;
+    const providerId = status.defaultAgent.providerId || fallbackProvider?.id;
+    if (!providerId) return null;
+    return {
+      providerId,
+      model: status.defaultAgent.model || "",
+      reasoningLevel: (status.defaultAgent.reasoningLevel ||
+        "medium") as ExperimentalProviderModelPickerValue["reasoningLevel"],
+    };
+  }, [status, fallbackProvider]);
 
   if (loading || !status) {
     return (
@@ -1125,7 +1157,72 @@ export function SettingsSection() {
         </CardContent>
       </Card>
 
-      {/* Step 3: Essential Conversation Controls (Compact 2-Column Row) */}
+      {/* Step 3: Default BB Agent (for new voice threads & background delegation) */}
+      <Card>
+        <CardHeader className="pb-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <CardTitle className="text-sm">Default BB Agent (for voice tasks)</CardTitle>
+              <CardDescription className="text-xs">
+                Pick which connected BB agent, model, and reasoning depth Voice Buddy uses for new
+                voice sessions (Codex, Claude Code, Kimi, Antigravity, etc.).
+              </CardDescription>
+            </div>
+            {hasCustomDefaultAgent && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={savingPrefs}
+                onClick={() =>
+                  void applyPreferences(
+                    {
+                      defaultAgentProviderId: "",
+                      defaultAgentModel: "",
+                      defaultAgentReasoningLevel: "",
+                    },
+                    "Default BB Agent reset to Auto",
+                  )
+                }
+              >
+                Reset to Auto
+              </Button>
+            )}
+          </div>
+        </CardHeader>
+        <CardContent className="flex flex-wrap items-center justify-between gap-3 pt-1">
+          {defaultAgentPickerValue ? (
+            <ProviderModelPicker
+              value={defaultAgentPickerValue}
+              allowProviderChange
+              align="start"
+              onChange={(next) => {
+                void applyPreferences(
+                  {
+                    defaultAgentProviderId: next.providerId,
+                    defaultAgentModel: next.model,
+                    defaultAgentReasoningLevel: next.reasoningLevel ?? "",
+                  },
+                  `Default BB Agent: ${next.model || next.providerId}${next.reasoningLevel ? ` (${next.reasoningLevel})` : ""}`,
+                );
+              }}
+            />
+          ) : (
+            <span className="text-xs text-muted-foreground">
+              {hasCustomDefaultAgent
+                ? `${status.defaultAgent.providerId || "auto"} / ${status.defaultAgent.model || "default"}${status.defaultAgent.reasoningLevel ? ` (${status.defaultAgent.reasoningLevel})` : ""}`
+                : "Auto (inherits BB default provider)"}
+            </span>
+          )}
+          <span className="text-xs text-muted-foreground">
+            {hasCustomDefaultAgent
+              ? `Saved: ${status.defaultAgent.providerId || "auto"}${status.defaultAgent.model ? ` · ${status.defaultAgent.model}` : ""}${status.defaultAgent.reasoningLevel ? ` · ${status.defaultAgent.reasoningLevel}` : ""}`
+              : "Auto — inherits from BB"}
+          </span>
+        </CardContent>
+      </Card>
+
+      {/* Step 4: Essential Conversation Controls (Compact 2-Column Row) */}
       <Card>
         <CardContent className="grid gap-4 py-4 sm:grid-cols-2">
           <div className="space-y-1.5">

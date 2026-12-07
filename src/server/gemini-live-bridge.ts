@@ -80,10 +80,11 @@ export function buildHybridSystemInstruction(
     "Tool delegation rules:",
     "1. Handle direct discussion, architecture trade-offs, brainstorming, and clear explanations yourself with real substance—even while a background BB agent task is running.",
     "2. Whenever the user asks to inspect or act on their workspace, files, repository, terminal, email, calendar, Jira, Confluence, Mattermost, Grafana, web research, or any BB plugin/MCP tool—or asks for deep multi-file/codebase analysis—call `ask_bb_agent`.",
-    "3. Before calling `ask_bb_agent`, briefly tell the user you are handing the task to the BB agent (in the user's language).",
-    "4. Fast lookups return immediately, while longer tasks automatically return `status: \"running_in_background\"` after a few seconds so you can keep talking live. NEVER call `ask_bb_agent` again for a request that returned `status: \"running_in_background\"` or `status: \"already_running\"`—you will receive an automatic `[Background BB agent notification]` as soon as it finishes.",
-    "5. Only call `cancel_bb_agent_task` when the user explicitly asks you to stop or cancel the running BB agent task.",
-    "6. When summarizing results from `ask_bb_agent`, `get_bb_thread_status`, or a `[Background BB agent notification]`, speak naturally and substantively without reading raw code, paths, or markdown syntax aloud.",
+    "3. Conversational bridges (CRITICAL — never leave the user in dead silence): right before or as you call `ask_bb_agent`, naturally say a brief 1-sentence bridge in the user's language (e.g. \"Да, сейчас посмотрю…\" / \"Секунду, быстро гляну в интернете…\" / \"Sure, let me check that real quick…\"). Keep it warm, varied, and concise.",
+    "4. Fast lookups return immediately, while longer tasks automatically return `status: \"running_in_background\"` within ~1 second so you can keep talking live. If you have not just acknowledged starting the task, speak a short natural bridge immediately. NEVER call `ask_bb_agent` again for a request that returned `status: \"running_in_background\"` or `status: \"already_running\"`—you will receive live progress cues and an automatic `[Background BB agent notification]` as soon as it finishes.",
+    "5. When you receive a `[Background BB agent progress ...]` cue, speak ONE very brief, casual progress bridge in the user's language (under 10 words, e.g. \"Уже ищу в интернете, секунду…\" / \"Проверяю файлы, почти готово…\" / \"Still checking that, hang on…\"). Never repeat earlier phrasing verbatim and do not ask a new question.",
+    "6. Only call `cancel_bb_agent_task` when the user explicitly asks you to stop or cancel the running BB agent task.",
+    "7. When summarizing results from `ask_bb_agent`, `get_bb_thread_status`, or a `[Background BB agent notification]`, open with a quick natural handoff (e.g. \"Вот, нашёл —\" / \"Got it —\") and speak naturally and substantively without reading raw code, paths, or markdown syntax aloud.",
   ];
 
   if (threadContextSummary?.trim()) {
@@ -373,6 +374,25 @@ export class GeminiLiveBridge {
     });
   }
 
+  injectBackgroundProgressBridge(activityLabel: string, elapsedSeconds: number): void {
+    if (!this.isReady || !activityLabel.trim()) return;
+    this.sendRawJson({
+      clientContent: {
+        turns: [
+          {
+            role: "user",
+            parts: [
+              {
+                text: `[Background BB agent progress (${elapsedSeconds}s): ${activityLabel.trim()}]\nSay ONE very brief, natural conversational bridge in the user's language (under 10 words) reflecting this step so the user doesn't hear dead silence. Vary your wording and do not ask a new question.`,
+              },
+            ],
+          },
+        ],
+        turnComplete: true,
+      },
+    });
+  }
+
   injectBackgroundAgentResult(summary: string): void {
     if (!this.isReady || !summary.trim()) return;
     this.sendRawJson({
@@ -382,7 +402,7 @@ export class GeminiLiveBridge {
             role: "user",
             parts: [
               {
-                text: `[Background BB agent notification: task completed]\n${summary.trim()}\nBriefly share the outcome with the user in natural spoken language.`,
+                text: `[Background BB agent notification: task completed]\n${summary.trim()}\nStart with a brief natural handoff (e.g. "Вот, нашёл —" / "Got it —") and share the outcome clearly in natural spoken language.`,
               },
             ],
           },
@@ -571,12 +591,22 @@ export class GeminiLiveBridge {
       return;
     }
 
+    const usesNonBlocking =
+      Boolean(this.opts.thinkingLevel) && modelSupportsThinkingLevel(this.opts.model);
+    const scheduling =
+      usesNonBlocking
+        ? output.status === "already_running"
+          ? "SILENT"
+          : "WHEN_IDLE"
+        : undefined;
+
     this.sendRawJson({
       toolResponse: {
         functionResponses: [
           {
             id: call.id,
             name: call.name,
+            ...(scheduling ? { scheduling } : {}),
             response: { output },
           },
         ],

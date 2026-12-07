@@ -33,6 +33,9 @@ export const voicePreferencesSchema = z.object({
   geminiLiveModel: z.string().min(3).max(128),
   geminiLiveThinkingLevel: geminiLiveThinkingLevelSchema,
   geminiLiveVoice: z.string().min(1).max(64),
+  defaultAgentProviderId: z.string().max(64),
+  defaultAgentModel: z.string().max(128),
+  defaultAgentReasoningLevel: z.string().max(32),
   yandexVoice: z.string().min(1).max(64),
   yandexEmotion: z.enum(["neutral", "good"]),
   yandexFolderId: z.string().max(128),
@@ -86,6 +89,11 @@ export const configStatusOutputSchema = z.object({
     geminiLive: z.string(),
     geminiLiveModel: z.string(),
     geminiLiveThinkingLevel: geminiLiveThinkingLevelSchema,
+  }),
+  defaultAgent: z.object({
+    providerId: z.string(),
+    model: z.string(),
+    reasoningLevel: z.string(),
   }),
   keys: z.object({
     geminiApiKey: z.boolean(),

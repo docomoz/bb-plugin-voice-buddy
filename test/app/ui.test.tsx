@@ -42,6 +42,11 @@ function makeConfigStatus(overrides: Partial<ConfigStatusOutput> = {}): ConfigSt
       geminiLiveModel: "gemini-4-live",
       geminiLiveThinkingLevel: "MEDIUM",
     },
+    defaultAgent: {
+      providerId: "",
+      model: "",
+      reasoningLevel: "",
+    },
     keys: {
       geminiApiKey: false,
       yandexApiKey: false,
@@ -123,8 +128,9 @@ describe("app UI slots & Guided Setup Studio", () => {
       },
     });
 
-    // Starts in Instant Zero-Config: zero API key inputs visible!
+    // Starts in Instant Zero-Config: zero API key inputs visible, Default BB Agent card shown!
     await slot.findByText(/Step 1 · Choose Your Mode/i);
+    await slot.findByText(/Default BB Agent/i);
     await slot.findByText(/Test Browser Voice/i);
     expect(slot.queryByLabelText(/gemini API key/i)).toBeNull();
     expect(slot.queryByLabelText(/openai API key/i)).toBeNull();
