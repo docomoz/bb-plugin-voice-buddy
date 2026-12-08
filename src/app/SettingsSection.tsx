@@ -507,17 +507,60 @@ export function SettingsSection() {
         status.defaultAgent.reasoningLevel),
   );
 
+  const savedProviderId = status?.defaultAgent.providerId ?? "";
+  const savedModel = status?.defaultAgent.model ?? "";
+  const savedReasoningLevel = status?.defaultAgent.reasoningLevel ?? "";
+  const hasStatus = status !== null;
+
+  // Hand the picker exactly what is saved (no invented "medium"), and only a
+  // new object when those fields change, so unrelated preference saves do not
+  // make the host picker re-normalize.
   const defaultAgentPickerValue = useMemo<ExperimentalProviderModelPickerValue | null>(() => {
-    if (!status) return null;
-    const providerId = status.defaultAgent.providerId || fallbackProvider?.id;
+    if (!hasStatus) return null;
+    const providerId = savedProviderId || fallbackProvider?.id;
     if (!providerId) return null;
     return {
       providerId,
-      model: status.defaultAgent.model || "",
-      reasoningLevel: (status.defaultAgent.reasoningLevel ||
-        "medium") as ExperimentalProviderModelPickerValue["reasoningLevel"],
+      model: savedModel,
+      reasoningLevel: savedReasoningLevel as ExperimentalProviderModelPickerValue["reasoningLevel"],
     };
-  }, [status, fallbackProvider]);
+  }, [hasStatus, savedProviderId, savedModel, savedReasoningLevel, fallbackProvider?.id]);
+
+  // The host picker reports its own normalization (a default model filled in,
+  // an unsupported reasoning level dropped) through onChange. Only a change
+  // that follows the user's own input in the picker is a choice worth saving;
+  // otherwise merely opening Settings would replace Auto with a custom agent,
+  // and saving the normalized value can feed straight back into the picker.
+  const pickerInteractionRef = useRef(false);
+  const markPickerInteraction = useCallback(() => {
+    pickerInteractionRef.current = true;
+  }, []);
+
+  const handleDefaultAgentChange = useCallback(
+    (next: ExperimentalProviderModelPickerValue) => {
+      const providerId = next.providerId ?? "";
+      const model = next.model ?? "";
+      const reasoningLevel = next.reasoningLevel ?? "";
+      if (
+        providerId === savedProviderId &&
+        model === savedModel &&
+        reasoningLevel === savedReasoningLevel
+      ) {
+        return;
+      }
+      if (!pickerInteractionRef.current) return;
+      pickerInteractionRef.current = false;
+      void applyPreferences(
+        {
+          defaultAgentProviderId: providerId,
+          defaultAgentModel: model,
+          defaultAgentReasoningLevel: reasoningLevel,
+        },
+        `Default BB Agent: ${model || providerId}${reasoningLevel ? ` (${reasoningLevel})` : ""}`,
+      );
+    },
+    [applyPreferences, savedProviderId, savedModel, savedReasoningLevel],
+  );
 
   if (loading || !status) {
     return (
@@ -1193,7 +1236,8 @@ export function SettingsSection() {
                 size="sm"
                 variant="outline"
                 disabled={savingPrefs}
-                onClick={() =>
+                onClick={() => {
+                  pickerInteractionRef.current = false;
                   void applyPreferences(
                     {
                       defaultAgentProviderId: "",
@@ -1201,8 +1245,8 @@ export function SettingsSection() {
                       defaultAgentReasoningLevel: "",
                     },
                     "Default BB Agent reset to Auto",
-                  )
-                }
+                  );
+                }}
               >
                 Reset to Auto
               </Button>
@@ -1211,21 +1255,21 @@ export function SettingsSection() {
         </CardHeader>
         <CardContent className="flex flex-wrap items-center justify-between gap-3 pt-1">
           {defaultAgentPickerValue ? (
-            <ProviderModelPicker
-              value={defaultAgentPickerValue}
-              allowProviderChange
-              align="start"
-              onChange={(next) => {
-                void applyPreferences(
-                  {
-                    defaultAgentProviderId: next.providerId,
-                    defaultAgentModel: next.model,
-                    defaultAgentReasoningLevel: next.reasoningLevel ?? "",
-                  },
-                  `Default BB Agent: ${next.model || next.providerId}${next.reasoningLevel ? ` (${next.reasoningLevel})` : ""}`,
-                );
-              }}
-            />
+            // React events from the picker's portaled popover still bubble
+            // through this wrapper.
+            <div
+              className="contents"
+              onPointerDownCapture={markPickerInteraction}
+              onClickCapture={markPickerInteraction}
+              onKeyDownCapture={markPickerInteraction}
+            >
+              <ProviderModelPicker
+                value={defaultAgentPickerValue}
+                allowProviderChange
+                align="start"
+                onChange={handleDefaultAgentChange}
+              />
+            </div>
           ) : (
             <span className="text-xs text-muted-foreground">
               {hasCustomDefaultAgent

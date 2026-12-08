@@ -1,12 +1,81 @@
 // @vitest-environment jsdom
-import { fireEvent } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { act, fireEvent } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
+import { toast } from "sonner";
 import { voiceBus } from "../../src/app/voice-bus.js";
 import type { ConfigStatusOutput } from "../../src/shared/rpc.js";
 
+// bb's real ProviderModelPicker normalizes the value it is given against the
+// live catalog (fills an empty model with the provider default, drops a
+// reasoning level the model does not support) and reports the result through
+// onChange. The SDK's test picker only calls onChange on an explicit click, so
+// this stand-in reproduces the host behavior that used to drive the
+// Settings -> Default BB Agent save loop.
+vi.mock("@get-bb/plugin-sdk/app", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@get-bb/plugin-sdk/app")>();
+  const React = await import("react");
+  type PickerValue = import("@get-bb/plugin-sdk/app").ExperimentalProviderModelPickerValue;
+  const catalog: Record<string, { defaultModel: string; reasoning: Record<string, string[]> }> = {
+    "claude-code": { defaultModel: "opus", reasoning: { opus: ["low", "high"], haiku: [] } },
+    codex: { defaultModel: "gpt-5", reasoning: { "gpt-5": ["low", "medium", "high"] } },
+  };
+  function NormalizingPicker(props: {
+    value: PickerValue;
+    onChange(value: PickerValue): void;
+  }) {
+    const { value, onChange } = props;
+    React.useEffect(() => {
+      const entry = catalog[value.providerId];
+      if (!entry) return;
+      const model = value.model || entry.defaultModel;
+      const levels = entry.reasoning[model] ?? [];
+      const reasoningLevel = levels.includes(value.reasoningLevel)
+        ? value.reasoningLevel
+        : (undefined as unknown as PickerValue["reasoningLevel"]);
+      if (model !== value.model || reasoningLevel !== value.reasoningLevel) {
+        onChange({ providerId: value.providerId, model, reasoningLevel });
+      }
+    }, [value]);
+    return React.createElement(
+      "div",
+      { "data-testid": "normalizing-picker" },
+      React.createElement(
+        "span",
+        { "data-testid": "picker-value" },
+        `${value.providerId}/${value.model}/${value.reasoningLevel}`,
+      ),
+      React.createElement(
+        "button",
+        {
+          type: "button",
+          onClick: () =>
+            onChange({ providerId: "claude-code", model: "opus", reasoningLevel: "high" }),
+        },
+        "Pick claude-code opus high",
+      ),
+      React.createElement(
+        "button",
+        { type: "button", onClick: () => onChange({ ...value }) },
+        "Re-pick current selection",
+      ),
+    );
+  }
+  return { ...actual, experimental_ProviderModelPicker: NormalizingPicker };
+});
+
+const mountedSlots: Array<{ lifecycle: { unmount(): void } }> = [];
+
 afterEach(() => {
   voiceBus.close();
+  for (const slot of mountedSlots.splice(0)) {
+    try {
+      slot.lifecycle.unmount();
+    } catch {
+      // already unmounted by the test
+    }
+  }
+  vi.restoreAllMocks();
 });
 
 function makeConfigStatus(overrides: Partial<ConfigStatusOutput> = {}): ConfigStatusOutput {
@@ -208,6 +277,131 @@ describe("app UI slots & Guided Setup Studio", () => {
     fireEvent.click(expandBtn);
     await slot.findByRole("dialog", { name: /BB Voice Buddy/i });
 
+    slot.lifecycle.unmount();
+  });
+});
+
+describe("Default BB Agent picker", () => {
+  const providers = {
+    status: "ready" as const,
+    providers: [
+      { id: "claude-code", label: "Claude Code", available: true },
+      { id: "codex", label: "Codex", available: true },
+    ],
+  } as unknown as Parameters<typeof renderSlot>[2] extends infer O
+    ? O extends { providers?: infer P }
+      ? P
+      : never
+    : never;
+
+  type DefaultAgent = ConfigStatusOutput["defaultAgent"];
+
+  async function renderSettings(initialAgent: DefaultAgent) {
+    const app = await loadPluginApp(() => import("../../app.js"));
+    let currentConfig = makeConfigStatus({ defaultAgent: initialAgent });
+    const slot = renderSlot(app.settingsSections[0]!, {}, {
+      providers,
+      rpc: {
+        getConfigStatus: () => currentConfig,
+        updatePreferences: (patch: Record<string, unknown>) => {
+          const p = patch as {
+            defaultAgentProviderId?: string;
+            defaultAgentModel?: string;
+            defaultAgentReasoningLevel?: string;
+          };
+          currentConfig = {
+            ...currentConfig,
+            defaultAgent: {
+              providerId: p.defaultAgentProviderId ?? currentConfig.defaultAgent.providerId,
+              model: p.defaultAgentModel ?? currentConfig.defaultAgent.model,
+              reasoningLevel:
+                p.defaultAgentReasoningLevel ?? currentConfig.defaultAgent.reasoningLevel,
+            },
+          };
+          return currentConfig;
+        },
+      },
+    });
+    mountedSlots.push(slot);
+    await slot.findByTestId("normalizing-picker");
+    return { slot, config: () => currentConfig };
+  }
+
+  // Lets the picker effect, the rpc round trip and the re-render settle; a
+  // save loop keeps producing calls across these turns. The stand-in picker
+  // re-checks every new value object, as the host picker did in the report.
+  async function settle() {
+    for (let i = 0; i < 10; i += 1) {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      });
+    }
+  }
+
+  const updateCalls = (slot: Awaited<ReturnType<typeof renderSettings>>["slot"]) =>
+    slot.inspection.rpcCalls.filter((c) => c.method === "updatePreferences");
+
+  it("does not save anything when Settings opens in Auto mode", async () => {
+    const success = vi.spyOn(toast, "success");
+    const { slot, config } = await renderSettings({ providerId: "", model: "", reasoningLevel: "" });
+    await settle();
+
+    expect(updateCalls(slot)).toHaveLength(0);
+    expect(success).not.toHaveBeenCalled();
+    expect(config().defaultAgent).toEqual({ providerId: "", model: "", reasoningLevel: "" });
+    await slot.findByText(/Auto — inherits from BB/i);
+    slot.lifecycle.unmount();
+  });
+
+  it("does not loop for a saved agent whose model has no reasoning levels", async () => {
+    const success = vi.spyOn(toast, "success");
+    const { slot } = await renderSettings({
+      providerId: "claude-code",
+      model: "haiku",
+      reasoningLevel: "",
+    });
+    await settle();
+
+    expect(updateCalls(slot)).toHaveLength(0);
+    expect(success).not.toHaveBeenCalled();
+    slot.lifecycle.unmount();
+  });
+
+  it("ignores a picker callback that repeats the saved selection", async () => {
+    const { slot } = await renderSettings({
+      providerId: "claude-code",
+      model: "opus",
+      reasoningLevel: "high",
+    });
+    await settle();
+    fireEvent.click(await slot.findByRole("button", { name: "Re-pick current selection" }));
+    await settle();
+
+    expect(updateCalls(slot)).toHaveLength(0);
+    slot.lifecycle.unmount();
+  });
+
+  it("saves a real pick once, and Reset to Auto stays in Auto", async () => {
+    const success = vi.spyOn(toast, "success");
+    const { slot, config } = await renderSettings({ providerId: "", model: "", reasoningLevel: "" });
+    await settle();
+
+    fireEvent.click(await slot.findByRole("button", { name: "Pick claude-code opus high" }));
+    await settle();
+    expect(updateCalls(slot)).toHaveLength(1);
+    expect(config().defaultAgent).toEqual({
+      providerId: "claude-code",
+      model: "opus",
+      reasoningLevel: "high",
+    });
+    expect(success).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(await slot.findByRole("button", { name: /Reset to Auto/i }));
+    await settle();
+    expect(updateCalls(slot)).toHaveLength(2);
+    expect(config().defaultAgent).toEqual({ providerId: "", model: "", reasoningLevel: "" });
+    expect(success).toHaveBeenCalledTimes(2);
+    await slot.findByText(/Auto — inherits from BB/i);
     slot.lifecycle.unmount();
   });
 });
