@@ -210,4 +210,70 @@ describe("app UI slots & Guided Setup Studio", () => {
 
     slot.lifecycle.unmount();
   });
+
+  it("supports BB-wide Alt+M mute toggle, command action, and Alt+Space push-to-talk while minimized", async () => {
+    const app = await loadPluginApp(() => import("../../app.js"));
+    const overlaySlot = app.appOverlays[0]!;
+
+    const muteCmd = app.commandPaletteActions.find((c) => c.id === "toggle-voice-buddy-mute");
+    expect(muteCmd).toBeDefined();
+
+    voiceBus.open({
+      scope: { kind: "thread", threadId: "th_hotkey_1" },
+      selection: { providerId: "codex", model: "gpt-5" },
+    });
+
+    const slot = renderSlot(overlaySlot, {}, {
+      rpc: {
+        getConfigStatus: () =>
+          makeConfigStatus({
+            voicePreset: "gemini-live",
+            voiceEngine: "gemini-live",
+            effectiveEngine: "gemini-live",
+            inputMode: "push-to-talk",
+          }),
+      },
+    });
+
+    await slot.findByRole("dialog", { name: /BB Voice Buddy/i });
+
+    // Minimize into floating mini player
+    const miniBtn = await slot.findByRole("button", { name: /Minimize Voice Buddy/i });
+    fireEvent.click(miniBtn);
+    await slot.findByRole("region", { name: /BB Voice Buddy mini player/i });
+
+    // Bare 'm' while minimized must NOT hijack typing or toggle mute
+    await slot.findByRole("button", { name: /^Mute microphone$/i });
+    fireEvent.keyDown(window, { key: "m", code: "KeyM" });
+    await slot.findByRole("button", { name: /^Mute microphone$/i });
+
+    // Alt/Option+M (which produces key="µ" on macOS) toggles mute while minimized
+    fireEvent.keyDown(window, { key: "µ", code: "KeyM", altKey: true });
+    await slot.findByRole("button", { name: /^Unmute microphone$/i });
+
+    // Unmute again via command palette action so PTT can capture
+    muteCmd!.run({ threadId: "th_hotkey_1", projectId: null } as never);
+    await slot.findByRole("button", { name: /^Mute microphone$/i });
+
+    // Bare Space while minimized must NOT start push-to-talk
+    await slot.findByRole("button", { name: /Hold to talk/i });
+    fireEvent.keyDown(window, { code: "Space", key: " " });
+    await slot.findByRole("button", { name: /Hold to talk/i });
+
+    // Alt/Option+Space while minimized activates push-to-talk and releasing Space stops it
+    fireEvent.keyDown(window, { code: "Space", key: " ", altKey: true });
+    await slot.findByRole("button", { name: /Listening…/i });
+
+    fireEvent.keyUp(window, { code: "Space", key: " ", altKey: true });
+    await slot.findByRole("button", { name: /Hold to talk/i });
+
+    // Releasing Alt before Space also cleanly ends push-to-talk
+    fireEvent.keyDown(window, { code: "Space", key: " ", altKey: true });
+    await slot.findByRole("button", { name: /Listening…/i });
+
+    fireEvent.keyUp(window, { code: "AltLeft", key: "Alt", altKey: false });
+    await slot.findByRole("button", { name: /Hold to talk/i });
+
+    slot.lifecycle.unmount();
+  });
 });

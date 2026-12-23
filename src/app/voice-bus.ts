@@ -18,13 +18,22 @@ export interface VoiceBusSnapshot {
   request: VoiceLaunchRequest | null;
 }
 
+export type VoiceBusAction = { type: "toggle-mute" };
+
 let currentSnapshot: VoiceBusSnapshot = { open: false, request: null };
 let nextLaunchId = 1;
 const listeners = new Set<() => void>();
+const actionListeners = new Set<(action: VoiceBusAction) => void>();
 
 function emit(): void {
   for (const listener of listeners) {
     listener();
+  }
+}
+
+function emitAction(action: VoiceBusAction): void {
+  for (const listener of actionListeners) {
+    listener(action);
   }
 }
 
@@ -63,6 +72,18 @@ export const voiceBus = {
     if (!currentSnapshot.open) return;
     currentSnapshot = { open: false, request: null };
     emit();
+  },
+
+  toggleMute(): void {
+    if (!currentSnapshot.open) return;
+    emitAction({ type: "toggle-mute" });
+  },
+
+  onAction(listener: (action: VoiceBusAction) => void): () => void {
+    actionListeners.add(listener);
+    return () => {
+      actionListeners.delete(listener);
+    };
   },
 
   getSnapshot(): VoiceBusSnapshot {
