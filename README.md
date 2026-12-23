@@ -37,16 +37,18 @@ bb plugin install git:https://github.com/docomoz/bb-plugin-voice-buddy.git@semve
 
 Click the **Voice** button in the BB sidebar footer, press `Cmd/Ctrl+Shift+V` from anywhere, or click the **Voice Buddy** orb icon inside any open thread composer.
 
-## Keyboard Shortcuts (Inside Fullscreen Overlay)
+## Keyboard Shortcuts
 
-| Shortcut | Action |
-| :--- | :--- |
-| `Cmd/Ctrl+Shift+V` | Open BB Voice Buddy |
-| `M` | Mute / unmute microphone |
-| `Space` (hold) | Push-to-Talk when in Push-to-Talk mode |
-| `Esc` | Close overlay |
+| Shortcut | Scope | Action |
+| :--- | :--- | :--- |
+| `Cmd/Ctrl+Shift+V` | Anywhere in BB | Open BB Voice Buddy |
+| `Alt/Option+M` | Anywhere in BB (incl. mini player) | Mute / unmute microphone |
+| `Alt/Option+Space` (hold) | Anywhere in BB (incl. mini player) | Push-to-Talk when in Push-to-Talk mode |
+| `Space` (hold) | Fullscreen overlay | Push-to-Talk when in Push-to-Talk mode |
+| `M` | Fullscreen overlay | Mute / unmute microphone |
+| `Esc` | Fullscreen overlay | Close overlay |
 
-*(When minimized to the floating mini player, `Esc`, `M`, and `Space` are released so you can type and navigate threads freely.)*
+*(When minimized to the floating mini player, bare `Esc`, `M`, and `Space` are released so you can type and navigate threads freely, while `Alt/Option+M` and `Alt/Option+Space` remain active.)*
 
 ## CLI Commands
 

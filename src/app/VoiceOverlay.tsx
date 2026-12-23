@@ -373,6 +373,7 @@ function VoiceOverlaySession({
   const mutedRef = useRef<boolean>(muted);
   mutedRef.current = muted;
   const livePttHeldRef = useRef<boolean>(false);
+  const pttKeyHoldSourceRef = useRef<"space" | "alt-space" | null>(null);
   const liveBatchRef = useRef<Int16Array[]>([]);
   const configLoadedRef = useRef<boolean>(false);
   const sessionReadyReceivedRef = useRef<boolean>(false);
@@ -918,12 +919,52 @@ function VoiceOverlaySession({
     window.addEventListener("pointercancel", onPointerUp);
   }, []);
 
+  // Subscribe to BB-wide command actions (e.g. Cmd/Ctrl+Shift+M mute toggle while minimized)
   useEffect(() => {
-    // When minimized into the floating widget, don't hijack keyboard shortcuts (Esc/M/Space)
-    // so the user can type, edit, and dismiss BB dialogs freely while talking.
-    if (minimized) return;
+    return voiceBus.onAction((action) => {
+      if (action.type === "toggle-mute") {
+        setMuted((prev) => !prev);
+      }
+    });
+  }, []);
 
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      // BB-wide Mute toggle: Alt/Option+M works even when minimized or focused in a thread
+      // (uses e.code === "KeyM" because macOS Option+M produces e.key === "µ")
+      if (
+        e.code === "KeyM" &&
+        e.altKey &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.shiftKey &&
+        !e.repeat
+      ) {
+        e.preventDefault();
+        setMuted((prev) => !prev);
+        return;
+      }
+
+      // BB-wide Push-to-Talk hold: Alt/Option+Space works even when minimized or focused in a thread
+      if (
+        e.code === "Space" &&
+        e.altKey &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        inputMode === "push-to-talk" &&
+        !e.repeat &&
+        !controlsOpenRef.current
+      ) {
+        e.preventDefault();
+        pttKeyHoldSourceRef.current = "alt-space";
+        startPttHold();
+        return;
+      }
+
+      // When minimized into the floating widget, don't hijack bare keyboard shortcuts (Esc/M/Space)
+      // so the user can type, edit, and dismiss BB dialogs freely while talking.
+      if (minimized) return;
+
       if (e.key === "Escape") {
         e.preventDefault();
         if (controlsOpenRef.current) {
@@ -954,6 +995,9 @@ function VoiceOverlaySession({
       }
       if (
         e.code === "Space" &&
+        !e.altKey &&
+        !e.metaKey &&
+        !e.ctrlKey &&
         inputMode === "push-to-talk" &&
         !e.repeat &&
         !controlsOpenRef.current &&
@@ -961,31 +1005,48 @@ function VoiceOverlaySession({
         !(target instanceof HTMLAnchorElement)
       ) {
         e.preventDefault();
+        pttKeyHoldSourceRef.current = "space";
         startPttHold();
       }
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
-      if (e.code === "Space" && inputMode === "push-to-talk") {
+      if (inputMode !== "push-to-talk") return;
+
+      if (
+        pttKeyHoldSourceRef.current === "alt-space" &&
+        (e.code === "Space" || e.key === "Alt")
+      ) {
+        if (e.code === "Space" && (livePttHeldRef.current || isCapturingSpeech)) {
+          e.preventDefault();
+        }
+        pttKeyHoldSourceRef.current = null;
+        stopPttHold();
+        return;
+      }
+
+      if (!minimized && e.code === "Space") {
         if (livePttHeldRef.current || isCapturingSpeech) {
           e.preventDefault();
         }
+        pttKeyHoldSourceRef.current = null;
         stopPttHold();
       }
     };
 
     const onWindowBlur = () => {
       if (inputMode === "push-to-talk") {
+        pttKeyHoldSourceRef.current = null;
         stopPttHold();
       }
     };
 
-    window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("keyup", onKeyUp, true);
     window.addEventListener("blur", onWindowBlur);
     return () => {
-      window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("keyup", onKeyUp, true);
       window.removeEventListener("blur", onWindowBlur);
     };
   }, [handleClose, inputMode, isCapturingSpeech, minimized, startPttHold, stopPttHold]);
@@ -1756,8 +1817,8 @@ function VoiceOverlaySession({
 
             <span className="hidden text-[11px] text-muted-foreground/80 sm:inline">
               {inputMode === "push-to-talk"
-                ? "Hold Space to talk · M mute · Esc close"
-                : "M mute · Esc close"}
+                ? "Hold Space (Alt+Space when mini) · M / Alt+M mute · Esc close"
+                : "M / Alt+M mute · Esc close"}
             </span>
           </div>
         </div>

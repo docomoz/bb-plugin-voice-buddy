@@ -83,6 +83,16 @@ export default definePluginApp((app) => {
     },
   });
 
+  // Command palette action to toggle mute even while minimized
+  // (keyboard shortcut Alt/Option+M is handled directly in VoiceOverlay to avoid browser Cmd+Shift+M conflicts)
+  app.commands.register({
+    id: "toggle-voice-buddy-mute",
+    title: "Toggle BB Voice Buddy Mute",
+    run() {
+      voiceBus.toggleMute();
+    },
+  });
+
   app.slots.experimental_appOverlay({
     id: "voice-buddy-overlay",
     component: VoiceOverlay,
